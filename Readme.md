@@ -46,7 +46,10 @@ Development Compose persists data and publishes PostgreSQL/Redis only on loopbac
 4. Start development services with
    `docker compose --env-file .env -f compose.yaml up -d`.
 5. Review `npm run db:migrate:status`, then explicitly apply pending migrations
-   with `npm run db:migrate`. Order: `001_initial_schema.sql`, then
+   with `npm run db:migrate`. If the Windows npm install supplies a shell shim
+   at `node_modules/.bin/node-pg-migrate`, use
+   `node --env-file-if-exists=.env node_modules/node-pg-migrate/bin/node-pg-migrate.js up`.
+   Order: `001_initial_schema.sql`, then
    `002_add_transcoding_config.sql`, `003_webhook_contract.sql`, then
    `004_webhook_encryption_key_metadata.sql`. Migrations 003/004
    prepare webhook contracts and encryption metadata; signed delivery is not implemented
@@ -82,7 +85,12 @@ Provisioning is supported through `npm run provision -- --help`. Operator databa
 access is separate from media API-key authentication: possessing a project key
 does not grant database access or permission to provision credentials. Provisioning
 needs PostgreSQL only; the processing API additionally needs the services above.
-There is no public signup, login, OAuth, session, or management HTTP API.
+The media API does not offer public project or key management. The separate
+[Clerk browser API](docs/clerk-browser-integration.md) accepts Clerk session
+tokens for project lookup, media registration, status, and thumbnail retrieval.
+An operator must link the Clerk identity to an existing account; signing in does
+not provision a Lumen project. The local playground uses this API for metadata
+and thumbnails and disables transcoding for its uploads.
 
 The CLI supports `project:create`, `project:list`, `key:issue`, `key:list`,
 `key:revoke`, and `key:rotate`. Writes require interactive stdin/stdout and typed
@@ -147,8 +155,8 @@ Podman-compatible runner tmpfs options. The guide describes context selection.
 
 ## Limitations and roadmap
 
-- Onboarding is operator-controlled; public self-service identity/onboarding and
-  management HTTP APIs are not implemented. Account emails are unverified metadata.
+- Project onboarding is operator-controlled; signing in through Clerk does not
+  create an account mapping or project. Account emails are unverified metadata.
 - Rotation is staged and not idempotent: duplicate/concurrent rotations can create
   separate replacements. No predecessor relationship is persisted. See
   [key recovery and limitations](docs/api-key-lifecycle.md).

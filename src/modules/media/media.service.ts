@@ -1,7 +1,7 @@
-import type { Pool } from 'pg';
-import { uuidv7 } from 'uuidv7';
-import { generateUploadToken, hashSha256 } from '../../shared/crypto.js';
-import { getStorageConfig } from '../../config/storage.js';
+import type { Pool } from "pg";
+import { uuidv7 } from "uuidv7";
+import { generateUploadToken, hashSha256 } from "../../shared/crypto.js";
+import { getStorageConfig } from "../../config/storage.js";
 import {
   type RegisterMediaInput,
   type RegisterMediaResponse,
@@ -12,14 +12,14 @@ import {
   type TranscodingRenditionInfo,
   type RenditionDeliveryResult,
   InvalidStateTransitionError,
-} from './media.types.js';
+} from "./media.types.js";
 import {
   validateTranscodingConfig,
   InvalidTranscodingConfigError,
   type TranscodingConfig,
   type SkippedProfile,
   type TranscodingProfileName,
-} from './transcoding-profiles.js';
+} from "./transcoding-profiles.js";
 
 export class MediaService {
   constructor(private db: Pool) {}
@@ -29,13 +29,15 @@ export class MediaService {
    */
   async registerMedia(
     projectId: string,
-    input: RegisterMediaInput
+    input: RegisterMediaInput,
   ): Promise<RegisterMediaResponse> {
     const assetId = uuidv7();
     const config = getStorageConfig();
 
     const { token: uploadToken, hash: uploadTokenHash } = generateUploadToken();
-    const expiresAt = new Date(Date.now() + config.uploadTokenTtlSeconds * 1000);
+    const expiresAt = new Date(
+      Date.now() + config.uploadTokenTtlSeconds * 1000,
+    );
     const storageKey = `media/${projectId}/${assetId}/original.mp4`;
 
     // Validate transcoding configuration if supplied
@@ -115,7 +117,7 @@ export class MediaService {
    */
   async findAssetForUploadPreflight(
     assetId: string,
-    rawUploadToken: string
+    rawUploadToken: string,
   ): Promise<ClaimUploadResult> {
     const tokenHash = hashSha256(rawUploadToken);
 
@@ -147,18 +149,24 @@ export class MediaService {
     const row = result.rows[0];
     if (!row) {
       // Do not leak whether asset exists to callers with invalid tokens
-      return { claimed: false, reason: 'invalid_token' };
+      return { claimed: false, reason: "invalid_token" };
     }
 
     // Check active token match
     if (row.upload_token_hash === tokenHash) {
-      if (row.upload_token_expires_at && row.upload_token_expires_at.getTime() <= Date.now()) {
-        return { claimed: false, reason: 'expired' };
+      if (
+        row.upload_token_expires_at &&
+        row.upload_token_expires_at.getTime() <= Date.now()
+      ) {
+        return { claimed: false, reason: "expired" };
       }
-      if (row.status !== 'uploading') {
+      if (row.status !== "uploading") {
         return {
           claimed: false,
-          reason: row.status === 'ready' ? 'already_uploaded' : 'in_progress_or_consumed',
+          reason:
+            row.status === "ready"
+              ? "already_uploaded"
+              : "in_progress_or_consumed",
         };
       }
       return {
@@ -176,12 +184,15 @@ export class MediaService {
     if (row.consumed_token_hash === tokenHash) {
       return {
         claimed: false,
-        reason: row.status === 'ready' ? 'already_uploaded' : 'in_progress_or_consumed',
+        reason:
+          row.status === "ready"
+            ? "already_uploaded"
+            : "in_progress_or_consumed",
       };
     }
 
     // Neither matches: invalid token
-    return { claimed: false, reason: 'invalid_token' };
+    return { claimed: false, reason: "invalid_token" };
   }
 
   /**
@@ -189,7 +200,10 @@ export class MediaService {
    * Invalidates upload_token_hash and records consumed_token_hash in metadata.
    * Returns false with specific reason if the token is invalid, expired, or already consumed.
    */
-  async claimUploadToken(assetId: string, rawUploadToken: string): Promise<ClaimUploadResult> {
+  async claimUploadToken(
+    assetId: string,
+    rawUploadToken: string,
+  ): Promise<ClaimUploadResult> {
     const tokenHash = hashSha256(rawUploadToken);
 
     const query = `
@@ -235,7 +249,10 @@ export class MediaService {
     return this.inspectClaimFailure(assetId, tokenHash);
   }
 
-  private async inspectClaimFailure(assetId: string, tokenHash: string): Promise<ClaimUploadResult> {
+  private async inspectClaimFailure(
+    assetId: string,
+    tokenHash: string,
+  ): Promise<ClaimUploadResult> {
     const inspectQuery = `
       SELECT
         id,
@@ -257,21 +274,24 @@ export class MediaService {
 
     const row = result.rows[0];
     if (!row) {
-      return { claimed: false, reason: 'invalid_token' };
+      return { claimed: false, reason: "invalid_token" };
     }
 
     if (row.consumed_token_hash === tokenHash) {
-      if (row.status === 'ready') {
-        return { claimed: false, reason: 'already_uploaded' };
+      if (row.status === "ready") {
+        return { claimed: false, reason: "already_uploaded" };
       }
-      return { claimed: false, reason: 'in_progress_or_consumed' };
+      return { claimed: false, reason: "in_progress_or_consumed" };
     }
 
-    if (row.upload_token_expires_at && row.upload_token_expires_at.getTime() <= Date.now()) {
-      return { claimed: false, reason: 'expired' };
+    if (
+      row.upload_token_expires_at &&
+      row.upload_token_expires_at.getTime() <= Date.now()
+    ) {
+      return { claimed: false, reason: "expired" };
     }
 
-    return { claimed: false, reason: 'in_progress_or_consumed' };
+    return { claimed: false, reason: "in_progress_or_consumed" };
   }
 
   /**
@@ -283,11 +303,14 @@ export class MediaService {
    *
    * If any step fails, the entire transaction rolls back cleanly.
    */
-  async finalizeUpload(assetId: string, uploadedBytes: number): Promise<MediaAssetPublic> {
+  async finalizeUpload(
+    assetId: string,
+    uploadedBytes: number,
+  ): Promise<MediaAssetPublic> {
     const client = await this.db.connect();
 
     try {
-      await client.query('BEGIN');
+      await client.query("BEGIN");
 
       // 1. Transition media asset from 'uploading' to 'ready'
       const updateAssetQuery = `
@@ -316,7 +339,7 @@ export class MediaService {
 
       if (assetResult.rowCount === 0) {
         throw new InvalidStateTransitionError(
-          `Cannot finalize asset "${assetId}": asset is not in "uploading" status`
+          `Cannot finalize asset "${assetId}": asset is not in "uploading" status`,
         );
       }
 
@@ -326,12 +349,12 @@ export class MediaService {
       const initialJobs = [
         {
           id: uuidv7(),
-          operation: 'extract_metadata',
+          operation: "extract_metadata",
           parameters: {},
         },
         {
           id: uuidv7(),
-          operation: 'generate_thumbnail',
+          operation: "generate_thumbnail",
           parameters: { offset_seconds: 1.0 },
         },
       ];
@@ -388,7 +411,7 @@ export class MediaService {
         ]);
       }
 
-      await client.query('COMMIT');
+      await client.query("COMMIT");
 
       const publicAsset: MediaAssetPublic = {
         id: assetRow.id,
@@ -402,13 +425,16 @@ export class MediaService {
         updated_at: assetRow.updated_at.toISOString(),
       };
 
-      if (assetRow.transcoding_config !== null && assetRow.transcoding_config !== undefined) {
+      if (
+        assetRow.transcoding_config !== null &&
+        assetRow.transcoding_config !== undefined
+      ) {
         publicAsset.transcoding_config = assetRow.transcoding_config;
       }
 
       return publicAsset;
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      await client.query("ROLLBACK").catch(() => {});
       throw err;
     } finally {
       client.release();
@@ -460,7 +486,10 @@ export class MediaService {
   /**
    * Retrieves public media asset metadata for a project.
    */
-  async getMediaAsset(projectId: string, assetId: string): Promise<MediaAssetPublic | null> {
+  async getMediaAsset(
+    projectId: string,
+    assetId: string,
+  ): Promise<MediaAssetPublic | null> {
     const query = `
       SELECT
         id,
@@ -517,7 +546,7 @@ export class MediaService {
     if (thumbResult.rows.length > 0) {
       const tRow = thumbResult.rows[0]!;
       thumbnail = {
-        status: 'ready',
+        status: "ready",
         url: `/v1/media/${assetId}/thumbnail`,
         mime_type: tRow.mime_type,
         width: tRow.width,
@@ -534,13 +563,15 @@ export class MediaService {
         ORDER BY created_at DESC
         LIMIT 1;
       `;
-      const jobResult = await this.db.query<{ status: string }>(jobQuery, [assetId]);
+      const jobResult = await this.db.query<{ status: string }>(jobQuery, [
+        assetId,
+      ]);
       if (jobResult.rows.length > 0) {
         const jStatus = jobResult.rows[0]!.status;
-        if (jStatus === 'queued' || jStatus === 'processing') {
-          thumbnail = { status: 'processing' };
-        } else if (jStatus === 'failed') {
-          thumbnail = { status: 'failed' };
+        if (jStatus === "queued" || jStatus === "processing") {
+          thumbnail = { status: "processing" };
+        } else if (jStatus === "failed") {
+          thumbnail = { status: "failed" };
         }
       }
     }
@@ -573,47 +604,56 @@ export class MediaService {
       `SELECT logical_key, version, storage_key, mime_type, file_size_bytes, width, height, created_at
        FROM media_outputs
        WHERE media_asset_id = $1 AND output_type = 'rendition' AND is_current = true;`,
-      [assetId]
+      [assetId],
     );
 
     const currentOutputsMap = new Map(
-      currentOutputsRes.rows.map((r) => [r.logical_key, r])
+      currentOutputsRes.rows.map((r) => [r.logical_key, r]),
     );
 
     const meta = row.metadata;
     const transcodeMeta = meta?.transcoding;
-    const skippedProfiles = (transcodeMeta?.skipped ?? meta?.skipped_profiles) as SkippedProfile[] | undefined;
+    const skippedProfiles = (transcodeMeta?.skipped ??
+      meta?.skipped_profiles) as SkippedProfile[] | undefined;
 
     let transcoding: TranscodingStatusInfo | undefined = undefined;
 
-    if (transcodeJobsResult.rows.length > 0 || (skippedProfiles && skippedProfiles.length > 0) || transcodeMeta) {
-      const renditions: TranscodingRenditionInfo[] = transcodeJobsResult.rows.map((r) => {
-        const params = typeof r.parameters === 'string' ? JSON.parse(r.parameters) : r.parameters;
-        const profile = params?.profile as TranscodingProfileName;
-        const matchingOutput = currentOutputsMap.get(`rendition_${profile}`);
+    if (
+      transcodeJobsResult.rows.length > 0 ||
+      (skippedProfiles && skippedProfiles.length > 0) ||
+      transcodeMeta
+    ) {
+      const renditions: TranscodingRenditionInfo[] =
+        transcodeJobsResult.rows.map((r) => {
+          const params =
+            typeof r.parameters === "string"
+              ? JSON.parse(r.parameters)
+              : r.parameters;
+          const profile = params?.profile as TranscodingProfileName;
+          const matchingOutput = currentOutputsMap.get(`rendition_${profile}`);
 
-        const rendition: TranscodingRenditionInfo = {
-          profile,
-          status: r.status,
-          target_width: params?.targetWidth,
-          target_height: params?.targetHeight,
-          job_id: r.id,
-        };
+          const rendition: TranscodingRenditionInfo = {
+            profile,
+            status: r.status,
+            target_width: params?.targetWidth,
+            target_height: params?.targetHeight,
+            job_id: r.id,
+          };
 
-        if (matchingOutput && r.status === 'completed') {
-          rendition.width = matchingOutput.width ?? undefined;
-          rendition.height = matchingOutput.height ?? undefined;
-          rendition.file_size_bytes = Number(matchingOutput.file_size_bytes);
-          rendition.mime_type = matchingOutput.mime_type;
-          rendition.version = matchingOutput.version;
-          rendition.completed_at = r.completed_at
-            ? r.completed_at.toISOString()
-            : matchingOutput.created_at.toISOString();
-          rendition.url = `/v1/media/${assetId}/renditions/${profile}`;
-        }
+          if (matchingOutput && r.status === "completed") {
+            rendition.width = matchingOutput.width ?? undefined;
+            rendition.height = matchingOutput.height ?? undefined;
+            rendition.file_size_bytes = Number(matchingOutput.file_size_bytes);
+            rendition.mime_type = matchingOutput.mime_type;
+            rendition.version = matchingOutput.version;
+            rendition.completed_at = r.completed_at
+              ? r.completed_at.toISOString()
+              : matchingOutput.created_at.toISOString();
+            rendition.url = `/v1/media/${assetId}/renditions/${profile}`;
+          }
 
-        return rendition;
-      });
+          return rendition;
+        });
 
       transcoding = {
         mode: transcodeMeta?.mode,
@@ -634,7 +674,10 @@ export class MediaService {
       updated_at: row.updated_at.toISOString(),
     };
 
-    if (row.transcoding_config !== null && row.transcoding_config !== undefined) {
+    if (
+      row.transcoding_config !== null &&
+      row.transcoding_config !== undefined
+    ) {
       publicAsset.transcoding_config = row.transcoding_config;
     }
 
@@ -656,7 +699,10 @@ export class MediaService {
   /**
    * Retrieves current thumbnail storage key and metadata for an authorized media asset.
    */
-  async getThumbnail(projectId: string, assetId: string): Promise<{
+  async getThumbnail(
+    projectId: string,
+    assetId: string,
+  ): Promise<{
     storageKey: string;
     mimeType: string;
     fileSizeBytes: number;
@@ -694,20 +740,20 @@ export class MediaService {
   async getRendition(
     projectId: string,
     assetId: string,
-    profile: string
+    profile: string,
   ): Promise<RenditionDeliveryResult> {
-    const validProfiles = ['360p', '480p', '720p', '1080p'];
+    const validProfiles = ["360p", "480p", "720p", "1080p"];
     if (!validProfiles.includes(profile)) {
-      return { status: 'invalid_profile' };
+      return { status: "invalid_profile" };
     }
 
     // Verify media asset exists and belongs to project
     const assetRes = await this.db.query<{ id: string }>(
       `SELECT id FROM media_assets WHERE id = $1 AND project_id = $2;`,
-      [assetId, projectId]
+      [assetId, projectId],
     );
     if (!assetRes.rows[0]) {
-      return { status: 'asset_not_found' };
+      return { status: "asset_not_found" };
     }
 
     const logicalKey = `rendition_${profile}`;
@@ -745,14 +791,14 @@ export class MediaService {
 
     const row = result.rows[0];
     if (!row) {
-      return { status: 'not_found' };
+      return { status: "not_found" };
     }
 
     if (row.storage_key && row.file_size_bytes) {
       return {
-        status: 'ready',
+        status: "ready",
         storageKey: row.storage_key,
-        mimeType: row.mime_type ?? 'video/mp4',
+        mimeType: row.mime_type ?? "video/mp4",
         fileSizeBytes: Number(row.file_size_bytes),
         width: row.width ?? undefined,
         height: row.height ?? undefined,
@@ -760,14 +806,14 @@ export class MediaService {
       };
     }
 
-    if (row.job_status === 'queued' || row.job_status === 'processing') {
-      return { status: 'processing' };
+    if (row.job_status === "queued" || row.job_status === "processing") {
+      return { status: "processing" };
     }
 
-    if (row.job_status === 'failed') {
-      return { status: 'failed' };
+    if (row.job_status === "failed") {
+      return { status: "failed" };
     }
 
-    return { status: 'not_found' };
+    return { status: "not_found" };
   }
 }

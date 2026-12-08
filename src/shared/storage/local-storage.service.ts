@@ -1,20 +1,36 @@
-import { mkdir, link, unlink, stat, lstat, readdir } from 'node:fs/promises';
-import { createWriteStream, lstatSync, realpathSync, type WriteStream } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve, sep, win32 } from 'node:path';
-import { uuidv7 } from 'uuidv7';
-import { getStorageConfig } from '../../config/storage.js';
+import { mkdir, link, unlink, stat, lstat, readdir } from "node:fs/promises";
+import {
+  createWriteStream,
+  lstatSync,
+  realpathSync,
+  type WriteStream,
+} from "node:fs";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  relative,
+  resolve,
+  sep,
+  win32,
+} from "node:path";
+import { uuidv7 } from "uuidv7";
+import { getStorageConfig } from "../../config/storage.js";
 
 export interface StorageService {
   init(): Promise<void>;
   getTempDir(): string;
   createTempFilePath(prefix?: string): string;
-  createTempWriteStream(tempFileName: string): { writeStream: WriteStream; tempFilePath: string };
+  createTempWriteStream(tempFileName: string): {
+    writeStream: WriteStream;
+    tempFilePath: string;
+  };
   commitFile(tempFilePath: string, storageKey: string): Promise<void>;
   unlinkFile(storageKeyOrPath: string): Promise<boolean>;
   resolvePath(storageKey: string): string;
   cleanupStaleTempFiles(
     maxAgeMs?: number,
-    isActiveCheck?: (assetId: string) => Promise<boolean>
+    isActiveCheck?: (assetId: string) => Promise<boolean>,
   ): Promise<{ deleted: number; errors: number }>;
   fileExists(storageKeyOrPath: string): Promise<boolean>;
 }
@@ -30,14 +46,14 @@ export class LocalStorageService implements StorageService {
     this.isCustomBaseDir = Boolean(baseDir);
     const config = getStorageConfig();
     this.baseDir = resolve(baseDir ?? config.baseDir);
-    this.tempDir = resolve(this.baseDir, '.tmp');
+    this.tempDir = resolve(this.baseDir, ".tmp");
   }
 
   async init(): Promise<void> {
     if (!this.isCustomBaseDir) {
       const config = getStorageConfig();
       this.baseDir = config.baseDir;
-      this.tempDir = resolve(this.baseDir, '.tmp');
+      this.tempDir = resolve(this.baseDir, ".tmp");
     }
     await mkdir(this.storageRoot(), { recursive: true });
     await mkdir(this.getTempDir(), { recursive: true });
@@ -45,30 +61,49 @@ export class LocalStorageService implements StorageService {
   }
 
   getTempDir(): string {
-    this.tempDir = this.resolvePath('.tmp');
+    this.tempDir = this.resolvePath(".tmp");
     return this.tempDir;
   }
 
-  createTempFilePath(prefix: string = 'tmp'): string {
-    if (!/^[a-zA-Z0-9_-]+$/.test(prefix)) throw new Error('Invalid temporary file prefix');
-    return this.checkedPath(resolve(this.getTempDir(), `${prefix}-${uuidv7()}.tmp`));
+  createTempFilePath(prefix: string = "tmp"): string {
+    if (!/^[a-zA-Z0-9_-]+$/.test(prefix))
+      throw new Error("Invalid temporary file prefix");
+    return this.checkedPath(
+      resolve(this.getTempDir(), `${prefix}-${uuidv7()}.tmp`),
+    );
   }
 
-  createTempWriteStream(tempFileName: string): { writeStream: WriteStream; tempFilePath: string } {
-    if (!tempFileName || tempFileName !== basename(tempFileName) || /[\\\0]/.test(tempFileName)) {
-      throw new Error('Invalid temporary file name');
+  createTempWriteStream(tempFileName: string): {
+    writeStream: WriteStream;
+    tempFilePath: string;
+  } {
+    if (
+      !tempFileName ||
+      tempFileName !== basename(tempFileName) ||
+      /[\\\0]/.test(tempFileName)
+    ) {
+      throw new Error("Invalid temporary file name");
     }
-    const tempFilePath = this.checkedPath(resolve(this.getTempDir(), tempFileName));
-    if (dirname(tempFilePath) !== this.getTempDir()) throw new Error('Invalid temporary file name');
+    const tempFilePath = this.checkedPath(
+      resolve(this.getTempDir(), tempFileName),
+    );
+    if (dirname(tempFilePath) !== this.getTempDir())
+      throw new Error("Invalid temporary file name");
     // Exclusive creation also refuses an existing leaf symlink.
-    const writeStream = createWriteStream(tempFilePath, { flags: 'wx', mode: 0o600 });
+    const writeStream = createWriteStream(tempFilePath, {
+      flags: "wx",
+      mode: 0o600,
+    });
     return { writeStream, tempFilePath };
   }
 
   async commitFile(tempFilePath: string, storageKey: string): Promise<void> {
     const sourcePath = this.checkedPath(tempFilePath);
-    if (dirname(sourcePath) !== this.getTempDir() || !(await lstat(sourcePath)).isFile()) {
-      throw new Error('Only regular temporary storage files can be promoted');
+    if (
+      dirname(sourcePath) !== this.getTempDir() ||
+      !(await lstat(sourcePath)).isFile()
+    ) {
+      throw new Error("Only regular temporary storage files can be promoted");
     }
     const destinationPath = this.resolvePath(storageKey);
     await mkdir(dirname(destinationPath), { recursive: true });
@@ -90,14 +125,20 @@ export class LocalStorageService implements StorageService {
         await unlink(targetPath);
         return true;
       } catch (err: unknown) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
           return false;
         }
-        console.warn(`[storage] Failed to delete file "${targetPath}":`, (err as Error).message);
+        console.warn(
+          `[storage] Failed to delete file "${targetPath}":`,
+          (err as Error).message,
+        );
         return false;
       }
     } catch (err: unknown) {
-      console.warn(`[storage] Path resolution error during cleanup:`, (err as Error).message);
+      console.warn(
+        `[storage] Path resolution error during cleanup:`,
+        (err as Error).message,
+      );
       return false;
     }
   }
@@ -121,7 +162,7 @@ export class LocalStorageService implements StorageService {
    */
   async cleanupStaleTempFiles(
     maxAgeMs: number = 2 * 60 * 60 * 1000,
-    isActiveCheck?: (assetId: string) => Promise<boolean>
+    isActiveCheck?: (assetId: string) => Promise<boolean>,
   ): Promise<{ deleted: number; errors: number }> {
     let deleted = 0;
     let errors = 0;
@@ -160,11 +201,17 @@ export class LocalStorageService implements StorageService {
           else errors++;
         } catch (fileErr) {
           errors++;
-          console.warn(`[storage] Failed to remove stale temporary file "${fullPath}":`, (fileErr as Error).message);
+          console.warn(
+            `[storage] Failed to remove stale temporary file "${fullPath}":`,
+            (fileErr as Error).message,
+          );
         }
       }
     } catch (dirErr) {
-      console.warn(`[storage] Unable to inspect temp directory for stale cleanup:`, (dirErr as Error).message);
+      console.warn(
+        `[storage] Unable to inspect temp directory for stale cleanup:`,
+        (dirErr as Error).message,
+      );
     }
 
     return { deleted, errors };
@@ -172,13 +219,17 @@ export class LocalStorageService implements StorageService {
 
   /** Canonicalize the existing ancestor, retaining missing suffixes for new installations. */
   private storageRoot(): string {
-    const configured = this.isCustomBaseDir ? this.baseDir : getStorageConfig().baseDir;
+    const configured = this.isCustomBaseDir
+      ? this.baseDir
+      : getStorageConfig().baseDir;
     if (configured !== this.configuredRoot || !this.canonicalRoot) {
       this.canonicalRoot = this.canonicalize(configured);
       this.configuredRoot = configured;
     }
     if (this.canonicalize(this.canonicalRoot) !== this.canonicalRoot) {
-      throw new Error('Security violation: storage root was replaced by a symlink');
+      throw new Error(
+        "Security violation: storage root was replaced by a symlink",
+      );
     }
     return this.canonicalRoot;
   }
@@ -187,14 +238,17 @@ export class LocalStorageService implements StorageService {
     let ancestor = resolve(path);
     const missing: string[] = [];
     for (;;) {
-      try { return resolve(realpathSync(ancestor), ...missing); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      try {
+        return resolve(realpathSync(ancestor), ...missing);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         // lstat distinguishes an absent component from a dangling configured symlink.
         try {
-          if (lstatSync(ancestor).isSymbolicLink()) throw new Error('Dangling storage root symlink');
+          if (lstatSync(ancestor).isSymbolicLink())
+            throw new Error("Dangling storage root symlink");
         } catch (statError) {
-          if ((statError as NodeJS.ErrnoException).code !== 'ENOENT') throw statError;
+          if ((statError as NodeJS.ErrnoException).code !== "ENOENT")
+            throw statError;
         }
         missing.unshift(basename(ancestor));
         const parent = dirname(ancestor);
@@ -208,17 +262,23 @@ export class LocalStorageService implements StorageService {
     const root = this.storageRoot();
     const fullPath = resolve(path);
     const suffix = relative(root, fullPath);
-    if (!suffix || suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) {
-      throw new Error('Security violation: storage path is outside its root');
+    if (
+      !suffix ||
+      suffix === ".." ||
+      suffix.startsWith(`..${sep}`) ||
+      isAbsolute(suffix)
+    ) {
+      throw new Error("Security violation: storage path is outside its root");
     }
     // Reject every existing symlink below the canonical root, including dangling leaves.
     let current = root;
     for (const component of suffix.split(sep)) {
       current = resolve(current, component);
       try {
-        if (lstatSync(current).isSymbolicLink()) throw new Error('Security violation: storage symlink');
+        if (lstatSync(current).isSymbolicLink())
+          throw new Error("Security violation: storage symlink");
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') break;
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
         throw error;
       }
     }
@@ -226,8 +286,15 @@ export class LocalStorageService implements StorageService {
   }
 
   resolvePath(storageKey: string): string {
-    if (!storageKey || storageKey.includes('\0') || isAbsolute(storageKey) || win32.isAbsolute(storageKey)) {
-      throw new Error('Security violation: storage keys must be relative paths');
+    if (
+      !storageKey ||
+      storageKey.includes("\0") ||
+      isAbsolute(storageKey) ||
+      win32.isAbsolute(storageKey)
+    ) {
+      throw new Error(
+        "Security violation: storage keys must be relative paths",
+      );
     }
     return this.checkedPath(resolve(this.storageRoot(), storageKey));
   }

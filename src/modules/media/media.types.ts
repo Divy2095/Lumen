@@ -2,7 +2,7 @@ import type {
   TranscodingConfig,
   SkippedProfile,
   TranscodingProfileName,
-} from './transcoding-profiles.js';
+} from "./transcoding-profiles.js";
 
 export interface RegisterMediaInput {
   original_filename: string;
@@ -27,7 +27,7 @@ export interface RegisterMediaResponse {
 }
 
 export interface ThumbnailInfo {
-  status: 'ready' | 'processing' | 'failed' | 'not_found';
+  status: "ready" | "processing" | "failed" | "not_found";
   url?: string | undefined;
   mime_type?: string | undefined;
   width?: number | null | undefined;
@@ -75,7 +75,11 @@ export interface MediaAssetPublic {
 
 export interface ClaimUploadResult {
   claimed: boolean;
-  reason?: 'invalid_token' | 'expired' | 'already_uploaded' | 'in_progress_or_consumed';
+  reason?:
+    | "invalid_token"
+    | "expired"
+    | "already_uploaded"
+    | "in_progress_or_consumed";
   asset?: {
     id: string;
     projectId: string;
@@ -85,7 +89,13 @@ export interface ClaimUploadResult {
 }
 
 export interface RenditionDeliveryResult {
-  status: 'ready' | 'processing' | 'failed' | 'not_found' | 'asset_not_found' | 'invalid_profile';
+  status:
+    | "ready"
+    | "processing"
+    | "failed"
+    | "not_found"
+    | "asset_not_found"
+    | "invalid_profile";
   storageKey?: string | undefined;
   mimeType?: string | undefined;
   fileSizeBytes?: number | undefined;
@@ -97,6 +107,6 @@ export interface RenditionDeliveryResult {
 export class InvalidStateTransitionError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = 'InvalidStateTransitionError';
+    this.name = "InvalidStateTransitionError";
   }
 }

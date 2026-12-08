@@ -63,7 +63,7 @@
  *   and must NOT insert additional `transpose` filters, which would cause double rotation.
  */
 
-export type TranscodingProfileName = '360p' | '480p' | '720p' | '1080p';
+export type TranscodingProfileName = "360p" | "480p" | "720p" | "1080p";
 
 export interface TranscodingProfileDefinition {
   readonly name: TranscodingProfileName;
@@ -72,27 +72,30 @@ export interface TranscodingProfileDefinition {
   readonly targetBitrateKbps: number;
 }
 
-export const SUPPORTED_PROFILES: Record<TranscodingProfileName, TranscodingProfileDefinition> = {
-  '360p': {
-    name: '360p',
+export const SUPPORTED_PROFILES: Record<
+  TranscodingProfileName,
+  TranscodingProfileDefinition
+> = {
+  "360p": {
+    name: "360p",
     maxWidth: 640,
     maxHeight: 360,
     targetBitrateKbps: 800,
   },
-  '480p': {
-    name: '480p',
+  "480p": {
+    name: "480p",
     maxWidth: 854,
     maxHeight: 480,
     targetBitrateKbps: 1400,
   },
-  '720p': {
-    name: '720p',
+  "720p": {
+    name: "720p",
     maxWidth: 1280,
     maxHeight: 720,
     targetBitrateKbps: 2800,
   },
-  '1080p': {
-    name: '1080p',
+  "1080p": {
+    name: "1080p",
     maxWidth: 1920,
     maxHeight: 1080,
     targetBitrateKbps: 5000,
@@ -100,13 +103,15 @@ export const SUPPORTED_PROFILES: Record<TranscodingProfileName, TranscodingProfi
 } as const;
 
 export const ORDERED_PROFILE_NAMES: readonly TranscodingProfileName[] = [
-  '360p',
-  '480p',
-  '720p',
-  '1080p',
+  "360p",
+  "480p",
+  "720p",
+  "1080p",
 ] as const;
 
-export type SkipReasonCode = 'SOURCE_ALREADY_WITHIN_PROFILE' | 'SOURCE_RESOLUTION_TOO_LOW';
+export type SkipReasonCode =
+  | "SOURCE_ALREADY_WITHIN_PROFILE"
+  | "SOURCE_RESOLUTION_TOO_LOW";
 
 export interface TranscodingConfig {
   enabled?: boolean | undefined;
@@ -138,7 +143,10 @@ export interface SkippedProfile {
   message: string;
 }
 
-export type ProfileResolutionMode = 'automatic' | 'client_selected' | 'disabled';
+export type ProfileResolutionMode =
+  | "automatic"
+  | "client_selected"
+  | "disabled";
 
 export interface ProfileResolutionResult {
   mode: ProfileResolutionMode;
@@ -154,7 +162,7 @@ export interface ProfileResolutionResult {
 export class InvalidTranscodingConfigError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = 'InvalidTranscodingConfigError';
+    this.name = "InvalidTranscodingConfigError";
   }
 }
 
@@ -178,23 +186,29 @@ export function validateTranscodingConfig(input: unknown): {
     return { valid: true, config: {} };
   }
 
-  if (typeof input !== 'object' || Array.isArray(input)) {
-    return { valid: false, error: 'Transcoding configuration must be an object' };
+  if (typeof input !== "object" || Array.isArray(input)) {
+    return {
+      valid: false,
+      error: "Transcoding configuration must be an object",
+    };
   }
 
   const raw = input as Record<string, unknown>;
 
   // Check unexpected properties
-  const allowedKeys = new Set(['enabled', 'profiles']);
+  const allowedKeys = new Set(["enabled", "profiles"]);
   for (const key of Object.keys(raw)) {
     if (!allowedKeys.has(key)) {
-      return { valid: false, error: `Unexpected property in transcoding configuration: "${key}"` };
+      return {
+        valid: false,
+        error: `Unexpected property in transcoding configuration: "${key}"`,
+      };
     }
   }
 
   let enabled: boolean | undefined = undefined;
   if (raw.enabled !== undefined) {
-    if (typeof raw.enabled !== 'boolean') {
+    if (typeof raw.enabled !== "boolean") {
       return { valid: false, error: 'Property "enabled" must be a boolean' };
     }
     enabled = raw.enabled;
@@ -203,14 +217,18 @@ export function validateTranscodingConfig(input: unknown): {
   let profiles: TranscodingProfileName[] | undefined = undefined;
   if (raw.profiles !== undefined) {
     if (!Array.isArray(raw.profiles)) {
-      return { valid: false, error: 'Property "profiles" must be an array of profile names' };
+      return {
+        valid: false,
+        error: 'Property "profiles" must be an array of profile names',
+      };
     }
 
     // Rule: enabled: false and non-empty profiles cannot be combined
     if (enabled === false && raw.profiles.length > 0) {
       return {
         valid: false,
-        error: 'Transcoding profiles cannot be specified when transcoding is disabled (enabled: false)',
+        error:
+          "Transcoding profiles cannot be specified when transcoding is disabled (enabled: false)",
       };
     }
 
@@ -218,15 +236,18 @@ export function validateTranscodingConfig(input: unknown): {
     const validatedProfiles: TranscodingProfileName[] = [];
 
     for (const item of raw.profiles) {
-      if (typeof item !== 'string') {
-        return { valid: false, error: 'Each profile in "profiles" must be a string' };
+      if (typeof item !== "string") {
+        return {
+          valid: false,
+          error: 'Each profile in "profiles" must be a string',
+        };
       }
 
       const trimmed = item.trim();
       if (!ORDERED_PROFILE_NAMES.includes(trimmed as TranscodingProfileName)) {
         return {
           valid: false,
-          error: `Unknown profile "${trimmed}". Supported profiles are: ${ORDERED_PROFILE_NAMES.join(', ')}`,
+          error: `Unknown profile "${trimmed}". Supported profiles are: ${ORDERED_PROFILE_NAMES.join(", ")}`,
         };
       }
 
@@ -265,12 +286,21 @@ export function normalizeSourceDimensions(dimensions: VideoDimensions): {
   const rawWidth = dimensions.width;
   const rawHeight = dimensions.height;
 
-  if (!Number.isSafeInteger(rawWidth) || rawWidth <= 0 || rawWidth > 16384 || !Number.isSafeInteger(rawHeight) || rawHeight <= 0 || rawHeight > 16384) {
-    throw new Error(`Invalid source dimensions: ${dimensions.width}x${dimensions.height}`);
+  if (
+    !Number.isSafeInteger(rawWidth) ||
+    rawWidth <= 0 ||
+    rawWidth > 16384 ||
+    !Number.isSafeInteger(rawHeight) ||
+    rawHeight <= 0 ||
+    rawHeight > 16384
+  ) {
+    throw new Error(
+      `Invalid source dimensions: ${dimensions.width}x${dimensions.height}`,
+    );
   }
 
   const rawRotation = dimensions.rotation ?? 0;
-  if (!Number.isFinite(rawRotation)) throw new Error('Invalid source rotation');
+  if (!Number.isFinite(rawRotation)) throw new Error("Invalid source rotation");
   // Normalize rotation to 0..359 degrees
   const normalizedRotation = ((Math.round(rawRotation) % 360) + 360) % 360;
   const isSwapped = normalizedRotation === 90 || normalizedRotation === 270;
@@ -315,7 +345,7 @@ export function calculateProfileDimensions(
   effectiveWidth: number,
   effectiveHeight: number,
   profile: TranscodingProfileDefinition,
-  isPortrait: boolean
+  isPortrait: boolean,
 ): {
   targetWidth: number;
   targetHeight: number;
@@ -328,10 +358,14 @@ export function calculateProfileDimensions(
   const boxWidth = isPortrait ? profile.maxHeight : profile.maxWidth;
   const boxHeight = isPortrait ? profile.maxWidth : profile.maxHeight;
 
-  const fitsWithinBox = effectiveWidth <= boxWidth && effectiveHeight <= boxHeight;
+  const fitsWithinBox =
+    effectiveWidth <= boxWidth && effectiveHeight <= boxHeight;
 
   // Scale factor to fit inside the profile bounding box
-  const scale = Math.min(boxWidth / effectiveWidth, boxHeight / effectiveHeight);
+  const scale = Math.min(
+    boxWidth / effectiveWidth,
+    boxHeight / effectiveHeight,
+  );
 
   // If scale > 1.0, the source is strictly smaller in both dimensions than the profile bounding box
   const isUpscaling = scale > 1.0;
@@ -399,7 +433,7 @@ export function calculateProfileDimensions(
  * 10. Even dimensions: all target dimensions are floored even integers >= 2.
  */
 export function resolveTranscodingProfiles(
-  input: ProfileResolutionInput
+  input: ProfileResolutionInput,
 ): ProfileResolutionResult {
   const normalized = normalizeSourceDimensions(input.source);
   const { effectiveWidth, effectiveHeight, isPortrait } = normalized;
@@ -415,7 +449,7 @@ export function resolveTranscodingProfiles(
   // 1. Explicitly disabled mode
   if (input.config && input.config.enabled === false) {
     return {
-      mode: 'disabled',
+      mode: "disabled",
       eligible: [],
       skipped: [],
       sourceNormalized: normalized,
@@ -427,10 +461,10 @@ export function resolveTranscodingProfiles(
   let candidates: TranscodingProfileName[];
 
   if (input.config && Array.isArray(input.config.profiles)) {
-    mode = 'client_selected';
+    mode = "client_selected";
     candidates = [...input.config.profiles];
   } else {
-    mode = 'automatic';
+    mode = "automatic";
     candidates = [...ORDERED_PROFILE_NAMES];
   }
 
@@ -446,7 +480,7 @@ export function resolveTranscodingProfiles(
       effectiveWidth,
       effectiveHeight,
       profileDef,
-      isPortrait
+      isPortrait,
     );
 
     // Rule 4: If source already fits inside profile bounding box,
@@ -454,7 +488,7 @@ export function resolveTranscodingProfiles(
     if (dimResult.fitsWithinBox) {
       skipped.push({
         profile: candidate,
-        reason: 'SOURCE_ALREADY_WITHIN_PROFILE',
+        reason: "SOURCE_ALREADY_WITHIN_PROFILE",
         message: `Source resolution (${effectiveWidth}x${effectiveHeight}) already fits within profile bounding box (${boxWidth}x${boxHeight})`,
       });
       continue;
@@ -462,10 +496,14 @@ export function resolveTranscodingProfiles(
 
     // Rule 3 & 5: Generate a rendition only when it actually reduces effective source dimensions.
     // Reserve SOURCE_RESOLUTION_TOO_LOW for genuinely incompatible cases.
-    if (!dimResult.reducesDimensions || dimResult.targetWidth < 2 || dimResult.targetHeight < 2) {
+    if (
+      !dimResult.reducesDimensions ||
+      dimResult.targetWidth < 2 ||
+      dimResult.targetHeight < 2
+    ) {
       skipped.push({
         profile: candidate,
-        reason: 'SOURCE_RESOLUTION_TOO_LOW',
+        reason: "SOURCE_RESOLUTION_TOO_LOW",
         message: `Source resolution (${effectiveWidth}x${effectiveHeight}) cannot be downscaled to a valid rendition for profile (${boxWidth}x${boxHeight})`,
       });
       continue;

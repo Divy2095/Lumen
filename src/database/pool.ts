@@ -1,25 +1,31 @@
-import { Pool, type PoolConfig } from 'pg';
+import { Pool, type PoolConfig } from "pg";
 
 /**
  * Parses and validates PostgreSQL connection configuration from environment variables.
  */
-export function getDatabasePoolConfig(overrides?: Partial<PoolConfig>): PoolConfig {
+export function getDatabasePoolConfig(
+  overrides?: Partial<PoolConfig>,
+): PoolConfig {
   const password = overrides?.password ?? process.env.PGPASSWORD;
   if (!password) {
-    throw new Error('Database configuration error: PGPASSWORD environment variable is required');
-  }
-
-  const rawPort = overrides?.port ? String(overrides.port) : process.env.PGPORT ?? '5432';
-  const port = Number(rawPort);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(
-      `Database configuration error: PGPORT must be an integer between 1 and 65535, received "${rawPort}"`
+      "Database configuration error: PGPASSWORD environment variable is required",
     );
   }
 
-  const host = overrides?.host ?? process.env.PGHOST ?? '127.0.0.1';
-  const database = overrides?.database ?? process.env.PGDATABASE ?? 'lumen';
-  const user = overrides?.user ?? process.env.PGUSER ?? 'lumen';
+  const rawPort = overrides?.port
+    ? String(overrides.port)
+    : (process.env.PGPORT ?? "5432");
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(
+      `Database configuration error: PGPORT must be an integer between 1 and 65535, received "${rawPort}"`,
+    );
+  }
+
+  const host = overrides?.host ?? process.env.PGHOST ?? "127.0.0.1";
+  const database = overrides?.database ?? process.env.PGDATABASE ?? "lumen";
+  const user = overrides?.user ?? process.env.PGUSER ?? "lumen";
 
   return {
     host,
@@ -41,8 +47,8 @@ export function createDatabasePool(overrides?: Partial<PoolConfig>): Pool {
   const config = getDatabasePoolConfig(overrides);
   const pool = new Pool(config);
 
-  pool.on('error', (err) => {
-    console.error('Unexpected error on idle PostgreSQL client:', err);
+  pool.on("error", (err) => {
+    console.error("Unexpected error on idle PostgreSQL client:", err);
   });
 
   return pool;

@@ -1,18 +1,22 @@
-import { Worker, DelayedError, type WorkerOptions, type Job } from 'bullmq';
-import { RetryProcessingError } from './job-lease.js';
-import { integerInRange, MAX_FFMPEG_INTEGER, MAX_TIMER_MS } from '../config/media-processing.js';
-import type { Pool } from 'pg';
-import { getRedisConnectionOptions } from '../config/redis.js';
+import { Worker, DelayedError, type WorkerOptions, type Job } from "bullmq";
+import { RetryProcessingError } from "./job-lease.js";
+import {
+  integerInRange,
+  MAX_FFMPEG_INTEGER,
+  MAX_TIMER_MS,
+} from "../config/media-processing.js";
+import type { Pool } from "pg";
+import { getRedisConnectionOptions } from "../config/redis.js";
 import {
   MEDIA_PROCESSING_QUEUE,
   type LumenJobPayload,
   type LumenJobResult,
-} from './queue.js';
-import { processJob, type ProcessJobOptions } from './processor.js';
-import type { FFprobeService } from '../modules/media/ffprobe.service.js';
-import type { FFmpegService } from '../modules/media/ffmpeg.service.js';
-import type { StorageService } from '../shared/storage/local-storage.service.js';
-import type { TranscodingService } from '../modules/media/transcoding.service.js';
+} from "./queue.js";
+import { processJob, type ProcessJobOptions } from "./processor.js";
+import type { FFprobeService } from "../modules/media/ffprobe.service.js";
+import type { FFmpegService } from "../modules/media/ffmpeg.service.js";
+import type { StorageService } from "../shared/storage/local-storage.service.js";
+import type { TranscodingService } from "../modules/media/transcoding.service.js";
 
 export interface WorkerLogger {
   info(obj: Record<string, unknown>, msg?: string): void;
@@ -22,13 +26,37 @@ export interface WorkerLogger {
 
 export const defaultWorkerLogger: WorkerLogger = {
   info(obj, msg) {
-    console.log(JSON.stringify({ level: 'info', time: new Date().toISOString(), component: 'media-worker', msg, ...obj }));
+    console.log(
+      JSON.stringify({
+        level: "info",
+        time: new Date().toISOString(),
+        component: "media-worker",
+        msg,
+        ...obj,
+      }),
+    );
   },
   warn(obj, msg) {
-    console.warn(JSON.stringify({ level: 'warn', time: new Date().toISOString(), component: 'media-worker', msg, ...obj }));
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        time: new Date().toISOString(),
+        component: "media-worker",
+        msg,
+        ...obj,
+      }),
+    );
   },
   error(obj, msg) {
-    console.error(JSON.stringify({ level: 'error', time: new Date().toISOString(), component: 'media-worker', msg, ...obj }));
+    console.error(
+      JSON.stringify({
+        level: "error",
+        time: new Date().toISOString(),
+        component: "media-worker",
+        msg,
+        ...obj,
+      }),
+    );
   },
 };
 
@@ -49,26 +77,63 @@ export interface CreateWorkerOptions {
  * with structured lifecycle logging and connection cleanup.
  */
 export function createMediaWorker(
-  options: CreateWorkerOptions = {}
+  options: CreateWorkerOptions = {},
 ): Worker<LumenJobPayload, LumenJobResult> {
   const queueName = options.queueName ?? MEDIA_PROCESSING_QUEUE;
   const logger = options.logger ?? defaultWorkerLogger;
-  const concurrency = integerInRange('Worker concurrency', options.workerOptions?.concurrency ?? options.concurrency ?? 5, 1, MAX_FFMPEG_INTEGER);
-  const lockDuration = integerInRange('BullMQ lockDuration', options.workerOptions?.lockDuration ?? 30000, 2, MAX_TIMER_MS);
-  const lockRenewTime = integerInRange('BullMQ lockRenewTime', options.workerOptions?.lockRenewTime ?? Math.floor(lockDuration / 2), 1, lockDuration - 1);
-  for (const name of ['stalledInterval', 'maximumRateLimitDelay', 'runRetryDelay'] as const) {
+  const concurrency = integerInRange(
+    "Worker concurrency",
+    options.workerOptions?.concurrency ?? options.concurrency ?? 5,
+    1,
+    MAX_FFMPEG_INTEGER,
+  );
+  const lockDuration = integerInRange(
+    "BullMQ lockDuration",
+    options.workerOptions?.lockDuration ?? 30000,
+    2,
+    MAX_TIMER_MS,
+  );
+  const lockRenewTime = integerInRange(
+    "BullMQ lockRenewTime",
+    options.workerOptions?.lockRenewTime ?? Math.floor(lockDuration / 2),
+    1,
+    lockDuration - 1,
+  );
+  for (const name of [
+    "stalledInterval",
+    "maximumRateLimitDelay",
+    "runRetryDelay",
+  ] as const) {
     const value = options.workerOptions?.[name];
-    if (value !== undefined) integerInRange(`BullMQ ${name}`, value, name === 'runRetryDelay' ? 0 : 1, MAX_TIMER_MS);
+    if (value !== undefined)
+      integerInRange(
+        `BullMQ ${name}`,
+        value,
+        name === "runRetryDelay" ? 0 : 1,
+        MAX_TIMER_MS,
+      );
   }
 
   const drainDelay = options.workerOptions?.drainDelay;
-  if (drainDelay !== undefined && (typeof drainDelay !== 'number' || !Number.isFinite(drainDelay) || drainDelay <= 0 || drainDelay > MAX_TIMER_MS / 1000)) {
-    throw new Error('BullMQ drainDelay must be positive finite seconds within the timer range');
+  if (
+    drainDelay !== undefined &&
+    (typeof drainDelay !== "number" ||
+      !Number.isFinite(drainDelay) ||
+      drainDelay <= 0 ||
+      drainDelay > MAX_TIMER_MS / 1000)
+  ) {
+    throw new Error(
+      "BullMQ drainDelay must be positive finite seconds within the timer range",
+    );
   }
 
   const worker = new Worker<LumenJobPayload, LumenJobResult>(
     queueName,
-    async (job: Job<LumenJobPayload, LumenJobResult>, token?: string, signal?: AbortSignal) => {
+    async (
+      job: Job<LumenJobPayload, LumenJobResult>,
+      token?: string,
+      signal?: AbortSignal,
+    ) => {
       const processOptions: ProcessJobOptions = { signal };
       if (options.ffprobeService !== undefined) {
         processOptions.ffprobeService = options.ffprobeService;
@@ -82,7 +147,12 @@ export function createMediaWorker(
       if (options.transcodingService !== undefined) {
         processOptions.transcodingService = options.transcodingService;
       }
-      return await processWithRedelivery(job, token, options.db, processOptions);
+      return await processWithRedelivery(
+        job,
+        token,
+        options.db,
+        processOptions,
+      );
     },
     {
       connection: getRedisConnectionOptions(),
@@ -90,10 +160,10 @@ export function createMediaWorker(
       concurrency,
       lockDuration,
       lockRenewTime,
-    }
+    },
   );
 
-  worker.on('active', (job) => {
+  worker.on("active", (job) => {
     logger.info(
       {
         jobId: job.id,
@@ -101,22 +171,22 @@ export function createMediaWorker(
         attemptsMade: job.attemptsMade,
         payload: job.data,
       },
-      `Job ${job.id} started processing`
+      `Job ${job.id} started processing`,
     );
   });
 
-  worker.on('completed', (job, result) => {
+  worker.on("completed", (job, result) => {
     logger.info(
       {
         jobId: job.id,
         jobName: job.name,
         result,
       },
-      `Job ${job.id} completed successfully`
+      `Job ${job.id} completed successfully`,
     );
   });
 
-  worker.on('failed', (job, err) => {
+  worker.on("failed", (job, err) => {
     logger.error(
       {
         jobId: job?.id,
@@ -125,12 +195,15 @@ export function createMediaWorker(
         error: err.message,
         stack: err.stack,
       },
-      `Job ${job?.id} failed processing`
+      `Job ${job?.id} failed processing`,
     );
   });
 
-  worker.on('error', (err) => {
-    logger.error({ error: err.message, stack: err.stack }, 'BullMQ worker encountered connection error');
+  worker.on("error", (err) => {
+    logger.error(
+      { error: err.message, stack: err.stack },
+      "BullMQ worker encountered connection error",
+    );
   });
 
   return worker;

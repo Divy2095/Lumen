@@ -1,10 +1,14 @@
-import { Queue } from 'bullmq';
-import type { Pool } from 'pg';
-import { uuidv7 } from 'uuidv7';
-import { fileURLToPath } from 'node:url';
-import { createMediaQueue, type LumenJobPayload, type LumenJobResult } from './queue.js';
-import { createDatabasePool } from '../database/pool.js';
-import { defaultWorkerLogger, type WorkerLogger } from './worker.js';
+import { Queue } from "bullmq";
+import type { Pool } from "pg";
+import { uuidv7 } from "uuidv7";
+import { fileURLToPath } from "node:url";
+import {
+  createMediaQueue,
+  type LumenJobPayload,
+  type LumenJobResult,
+} from "./queue.js";
+import { createDatabasePool } from "../database/pool.js";
+import { defaultWorkerLogger, type WorkerLogger } from "./worker.js";
 
 export interface OutboxPublisherOptions {
   batchSize?: number;
@@ -38,12 +42,25 @@ export class OutboxPublisher {
   constructor(
     private db: Pool,
     private queue: Queue<LumenJobPayload, LumenJobResult>,
-    options: OutboxPublisherOptions = {}
+    options: OutboxPublisherOptions = {},
   ) {
-    this.batchSize = options.batchSize ?? (process.env.OUTBOX_BATCH_SIZE ? parseInt(process.env.OUTBOX_BATCH_SIZE, 10) : 20);
-    this.pollIntervalMs = options.pollIntervalMs ?? (process.env.OUTBOX_POLL_INTERVAL_MS ? parseInt(process.env.OUTBOX_POLL_INTERVAL_MS, 10) : 1000);
-    this.leaseDurationMs = options.leaseDurationMs ?? (process.env.OUTBOX_LEASE_DURATION_MS ? parseInt(process.env.OUTBOX_LEASE_DURATION_MS, 10) : 30000);
-    this.publisherId = options.publisherId ?? `publisher-${process.pid}-${uuidv7().slice(0, 8)}`;
+    this.batchSize =
+      options.batchSize ??
+      (process.env.OUTBOX_BATCH_SIZE
+        ? parseInt(process.env.OUTBOX_BATCH_SIZE, 10)
+        : 20);
+    this.pollIntervalMs =
+      options.pollIntervalMs ??
+      (process.env.OUTBOX_POLL_INTERVAL_MS
+        ? parseInt(process.env.OUTBOX_POLL_INTERVAL_MS, 10)
+        : 1000);
+    this.leaseDurationMs =
+      options.leaseDurationMs ??
+      (process.env.OUTBOX_LEASE_DURATION_MS
+        ? parseInt(process.env.OUTBOX_LEASE_DURATION_MS, 10)
+        : 30000);
+    this.publisherId =
+      options.publisherId ?? `publisher-${process.pid}-${uuidv7().slice(0, 8)}`;
     this.logger = options.logger ?? defaultWorkerLogger;
   }
 
@@ -62,7 +79,7 @@ export class OutboxPublisher {
         batchSize: this.batchSize,
         leaseDurationMs: this.leaseDurationMs,
       },
-      'Outbox publisher started'
+      "Outbox publisher started",
     );
 
     this.scheduleNextPoll(0);
@@ -86,7 +103,10 @@ export class OutboxPublisher {
       await this.inFlightPollPromise.catch(() => {});
     }
 
-    this.logger.info({ publisherId: this.publisherId }, 'Outbox publisher stopped');
+    this.logger.info(
+      { publisherId: this.publisherId },
+      "Outbox publisher stopped",
+    );
   }
 
   private scheduleNextPoll(delayMs: number): void {
@@ -101,12 +121,13 @@ export class OutboxPublisher {
       try {
         const publishedCount = await this.pollOnce();
         // If we found a full batch, poll immediately again; otherwise wait pollIntervalMs
-        const nextDelay = publishedCount >= this.batchSize ? 50 : this.pollIntervalMs;
+        const nextDelay =
+          publishedCount >= this.batchSize ? 50 : this.pollIntervalMs;
         this.scheduleNextPoll(nextDelay);
       } catch (err: any) {
         this.logger.error(
           { publisherId: this.publisherId, err: err?.message },
-          'Error occurred during outbox polling cycle'
+          "Error occurred during outbox polling cycle",
         );
         this.scheduleNextPoll(this.pollIntervalMs);
       }
@@ -144,7 +165,7 @@ export class OutboxPublisher {
     let claimedEvents: OutboxEventRow[] = [];
 
     try {
-      await client.query('BEGIN');
+      await client.query("BEGIN");
 
       const claimQuery = `
         WITH claimable AS (
@@ -176,10 +197,10 @@ export class OutboxPublisher {
         this.leaseDurationMs,
       ]);
 
-      await client.query('COMMIT');
+      await client.query("COMMIT");
       claimedEvents = claimResult.rows;
     } catch (err: any) {
-      await client.query('ROLLBACK').catch(() => {});
+      await client.query("ROLLBACK").catch(() => {});
       throw err;
     } finally {
       client.release();
@@ -191,7 +212,7 @@ export class OutboxPublisher {
 
     this.logger.info(
       { publisherId: this.publisherId, count: claimedEvents.length },
-      `Claimed ${claimedEvents.length} outbox event(s) for dispatch`
+      `Claimed ${claimedEvents.length} outbox event(s) for dispatch`,
     );
 
     // 2. Dispatch events to BullMQ and record completion
@@ -200,19 +221,19 @@ export class OutboxPublisher {
     for (const event of claimedEvents) {
       try {
         const payload =
-          typeof event.payload === 'string'
+          typeof event.payload === "string"
             ? JSON.parse(event.payload)
             : event.payload;
 
         // Validate payload
         if (
           !payload ||
-          typeof payload !== 'object' ||
+          typeof payload !== "object" ||
           !payload.jobId ||
           !payload.operation
         ) {
           throw new Error(
-            `Invalid outbox event payload: missing required fields (jobId, operation)`
+            `Invalid outbox event payload: missing required fields (jobId, operation)`,
           );
         }
 
@@ -232,7 +253,7 @@ export class OutboxPublisher {
           },
           {
             jobId: customJobId,
-          }
+          },
         );
 
         // Mark as published in PostgreSQL ONLY if this publisher still owns the valid lease
@@ -245,7 +266,7 @@ export class OutboxPublisher {
            WHERE id = $1
              AND locked_by = $2
              AND locked_until >= NOW();`,
-          [event.id, this.publisherId]
+          [event.id, this.publisherId],
         );
 
         if (markRes.rowCount && markRes.rowCount > 0) {
@@ -256,7 +277,7 @@ export class OutboxPublisher {
               queueJobId: customJobId,
               operation: payload.operation,
             },
-            `Outbox event ${event.id} successfully published to BullMQ`
+            `Outbox event ${event.id} successfully published to BullMQ`,
           );
           successCount++;
         } else {
@@ -265,13 +286,13 @@ export class OutboxPublisher {
               eventId: event.id,
               publisherId: this.publisherId,
             },
-            `Lease expired or ownership lost for outbox event ${event.id}; did not mark published`
+            `Lease expired or ownership lost for outbox event ${event.id}; did not mark published`,
           );
         }
       } catch (publishErr: any) {
         this.logger.error(
           { eventId: event.id, err: publishErr?.message },
-          `Failed to publish outbox event ${event.id}`
+          `Failed to publish outbox event ${event.id}`,
         );
 
         // On publication failure: unlock event and record error ONLY if this publisher still owns the lease
@@ -283,7 +304,11 @@ export class OutboxPublisher {
            WHERE id = $1
              AND locked_by = $3
              AND locked_until >= NOW();`,
-          [event.id, publishErr?.message ?? 'Unknown publication error', this.publisherId]
+          [
+            event.id,
+            publishErr?.message ?? "Unknown publication error",
+            this.publisherId,
+          ],
         );
       }
     }
@@ -307,10 +332,13 @@ async function runStandalone(): Promise<void> {
     if (isShuttingDown) return;
     isShuttingDown = true;
 
-    publisher.logger.info({ signal }, 'Termination signal received; starting graceful outbox publisher shutdown');
+    publisher.logger.info(
+      { signal },
+      "Termination signal received; starting graceful outbox publisher shutdown",
+    );
 
     const forceTimer = setTimeout(() => {
-      publisher.logger.error({}, 'Graceful shutdown timed out; forcing exit');
+      publisher.logger.error({}, "Graceful shutdown timed out; forcing exit");
       process.exit(1);
     }, SHUTDOWN_TIMEOUT_MS);
     forceTimer.unref();
@@ -320,23 +348,26 @@ async function runStandalone(): Promise<void> {
       await queue.close();
       await db.end();
       clearTimeout(forceTimer);
-      publisher.logger.info({}, 'Outbox publisher shutdown completed cleanly');
+      publisher.logger.info({}, "Outbox publisher shutdown completed cleanly");
       process.exit(0);
     } catch (err) {
       clearTimeout(forceTimer);
-      publisher.logger.error({ err }, 'Error during outbox publisher shutdown');
+      publisher.logger.error({ err }, "Error during outbox publisher shutdown");
       process.exit(1);
     }
   };
 
-  process.on('SIGINT', () => void shutdown('SIGINT'));
-  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
   publisher.start();
 }
 
 // Check if this module is being run directly as a CLI script
 const currentFile = fileURLToPath(import.meta.url);
-if (process.argv[1] && currentFile === fileURLToPath(new URL(process.argv[1], 'file:'))) {
+if (
+  process.argv[1] &&
+  currentFile === fileURLToPath(new URL(process.argv[1], "file:"))
+) {
   void runStandalone();
 }

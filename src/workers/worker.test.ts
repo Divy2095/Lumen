@@ -1,12 +1,12 @@
-import '../test/integration-preload.js';
-import { describe, it, before, after } from 'node:test';
-import assert from 'node:assert/strict';
-import { QueueEvents, type Job } from 'bullmq';
+import "../test/integration-preload.js";
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { QueueEvents, type Job } from "bullmq";
 import {
   createRedisConnection,
   closeRedisConnection,
   getRedisConnectionOptions,
-} from '../config/redis.js';
+} from "../config/redis.js";
 import {
   TEST_JOB_NAME,
   createMediaQueue,
@@ -14,61 +14,61 @@ import {
   type LumenJobResult,
   type TestJobPayload,
   type TestJobResult,
-} from './queue.js';
-import { processJob } from './processor.js';
-import { createMediaWorker, type WorkerLogger } from './worker.js';
+} from "./queue.js";
+import { processJob } from "./processor.js";
+import { createMediaWorker, type WorkerLogger } from "./worker.js";
 
-describe('Media Processing Worker Suite', () => {
-  describe('1. Processor Unit Tests (No Redis Required)', () => {
-    it('should process a valid test-job payload and return typed result', async () => {
+describe("Media Processing Worker Suite", () => {
+  describe("1. Processor Unit Tests (No Redis Required)", () => {
+    it("should process a valid test-job payload and return typed result", async () => {
       const mockJob = {
-        id: 'mock-1',
+        id: "mock-1",
         name: TEST_JOB_NAME,
         data: {
-          message: 'Hello Unit Test',
+          message: "Hello Unit Test",
           timestamp: new Date().toISOString(),
         },
       } as unknown as Job<LumenJobPayload, LumenJobResult>;
 
       const result = (await processJob(mockJob)) as TestJobResult;
-      assert.strictEqual(result.receivedMessage, 'Hello Unit Test');
-      assert.ok(typeof result.processedAt === 'string');
+      assert.strictEqual(result.receivedMessage, "Hello Unit Test");
+      assert.ok(typeof result.processedAt === "string");
       assert.ok(result.durationMs >= 40);
     });
 
-    it('should reject a failing job payload with forced error', async () => {
+    it("should reject a failing job payload with forced error", async () => {
       const mockJob = {
-        id: 'mock-fail',
+        id: "mock-fail",
         name: TEST_JOB_NAME,
         data: {
-          message: 'Expected failure test',
+          message: "Expected failure test",
           fail: true,
         },
       } as unknown as Job<LumenJobPayload, LumenJobResult>;
 
       await assert.rejects(
         async () => await processJob(mockJob),
-        /Job mock-fail forced failure: Expected failure test/
+        /Job mock-fail forced failure: Expected failure test/,
       );
     });
 
-    it('should throw an error for unknown job types', async () => {
+    it("should throw an error for unknown job types", async () => {
       const mockJob = {
-        id: 'mock-unknown',
-        name: 'unknown-job-type',
+        id: "mock-unknown",
+        name: "unknown-job-type",
         data: {
-          message: 'Unknown',
+          message: "Unknown",
         },
       } as unknown as Job<LumenJobPayload, LumenJobResult>;
 
       await assert.rejects(
         async () => await processJob(mockJob),
-        /Unhandled job type: unknown-job-type/
+        /Unhandled job type: unknown-job-type/,
       );
     });
   });
 
-  describe('2. Live Redis + BullMQ Integration Suite', () => {
+  describe("2. Live Redis + BullMQ Integration Suite", () => {
     let redisAvailable = false;
     let testQueueName: string;
     let queue: ReturnType<typeof createMediaQueue>;
@@ -92,7 +92,7 @@ describe('Media Processing Worker Suite', () => {
       try {
         await probeClient.connect();
         const reply = await probeClient.ping();
-        if (reply === 'PONG') {
+        if (reply === "PONG") {
           redisAvailable = true;
         }
       } catch {
@@ -120,45 +120,51 @@ describe('Media Processing Worker Suite', () => {
       }
     });
 
-    it('should verify live Redis connectivity via PING', async (t) => {
+    it("should verify live Redis connectivity via PING", async (t) => {
       if (!redisAvailable) {
-        t.skip('Redis is not available');
+        t.skip("Redis is not available");
         return;
       }
 
       const client = createRedisConnection();
       try {
         const pingResponse = await client.ping();
-        assert.strictEqual(pingResponse, 'PONG');
+        assert.strictEqual(pingResponse, "PONG");
       } finally {
         await closeRedisConnection(client);
       }
     });
 
-    it('should successfully submit a typed test job to the queue', async (t) => {
+    it("should successfully submit a typed test job to the queue", async (t) => {
       if (!redisAvailable) {
-        t.skip('Redis is not available');
+        t.skip("Redis is not available");
         return;
       }
 
       const payload: TestJobPayload = {
-        message: 'Integration test job',
+        message: "Integration test job",
         timestamp: new Date().toISOString(),
       };
 
       const job = await queue.add(TEST_JOB_NAME, payload);
       assert.ok(job.id);
       assert.strictEqual(job.name, TEST_JOB_NAME);
-      assert.strictEqual((job.data as TestJobPayload).message, 'Integration test job');
+      assert.strictEqual(
+        (job.data as TestJobPayload).message,
+        "Integration test job",
+      );
 
       const retrievedJob = await queue.getJob(job.id);
       assert.ok(retrievedJob);
-      assert.strictEqual((retrievedJob.data as TestJobPayload).message, 'Integration test job');
+      assert.strictEqual(
+        (retrievedJob.data as TestJobPayload).message,
+        "Integration test job",
+      );
     });
 
-    it('should execute worker and complete job successfully', async (t) => {
+    it("should execute worker and complete job successfully", async (t) => {
       if (!redisAvailable) {
-        t.skip('Redis is not available');
+        t.skip("Redis is not available");
         return;
       }
 
@@ -169,29 +175,32 @@ describe('Media Processing Worker Suite', () => {
 
       try {
         const payload: TestJobPayload = {
-          message: 'Process me successfully',
+          message: "Process me successfully",
           timestamp: new Date().toISOString(),
         };
 
         const job = await queue.add(TEST_JOB_NAME, payload);
-        const result = (await job.waitUntilFinished(queueEvents, 10000)) as TestJobResult;
+        const result = (await job.waitUntilFinished(
+          queueEvents,
+          10000,
+        )) as TestJobResult;
 
-        assert.strictEqual(result.receivedMessage, 'Process me successfully');
-        assert.ok(typeof result.processedAt === 'string');
+        assert.strictEqual(result.receivedMessage, "Process me successfully");
+        assert.ok(typeof result.processedAt === "string");
         assert.ok(result.durationMs >= 40);
 
         const updatedJob = await queue.getJob(job.id!);
         assert.ok(updatedJob);
         const state = await updatedJob.getState();
-        assert.strictEqual(state, 'completed');
+        assert.strictEqual(state, "completed");
       } finally {
         await worker.close();
       }
     });
 
-    it('should handle job failure properly and transition to failed state', async (t) => {
+    it("should handle job failure properly and transition to failed state", async (t) => {
       if (!redisAvailable) {
-        t.skip('Redis is not available');
+        t.skip("Redis is not available");
         return;
       }
 
@@ -205,7 +214,7 @@ describe('Media Processing Worker Suite', () => {
 
       try {
         const payload: TestJobPayload = {
-          message: 'Should deliberately fail',
+          message: "Should deliberately fail",
           timestamp: new Date().toISOString(),
           fail: true,
         };
@@ -215,22 +224,25 @@ describe('Media Processing Worker Suite', () => {
 
         await assert.rejects(
           async () => await job.waitUntilFinished(queueEvents, 10000),
-          /Should deliberately fail/
+          /Should deliberately fail/,
         );
 
         const updatedJob = await queue.getJob(job.id!);
         assert.ok(updatedJob);
         const state = await updatedJob.getState();
-        assert.strictEqual(state, 'failed');
-        assert.match(updatedJob.failedReason ?? '', /forced failure: Should deliberately fail/);
+        assert.strictEqual(state, "failed");
+        assert.match(
+          updatedJob.failedReason ?? "",
+          /forced failure: Should deliberately fail/,
+        );
       } finally {
         await worker.close();
       }
     });
 
-    it('should support graceful shutdown without hanging connections', async (t) => {
+    it("should support graceful shutdown without hanging connections", async (t) => {
       if (!redisAvailable) {
-        t.skip('Redis is not available');
+        t.skip("Redis is not available");
         return;
       }
 

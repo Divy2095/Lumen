@@ -1,6 +1,6 @@
-import type { Pool } from 'pg';
-import { hashSha256 } from '../../shared/crypto.js';
-import type { AuthenticatedProject } from './auth.types.js';
+import type { Pool } from "pg";
+import { hashSha256 } from "../../shared/crypto.js";
+import type { AuthenticatedProject } from "./auth.types.js";
 
 export class AuthService {
   constructor(private db: Pool) {}
@@ -8,8 +8,10 @@ export class AuthService {
   /**
    * Authenticates a Bearer or API Key against api_keys and active projects.
    */
-  async authenticateApiKey(rawKey: string): Promise<AuthenticatedProject | null> {
-    if (!rawKey || typeof rawKey !== 'string') {
+  async authenticateApiKey(
+    rawKey: string,
+  ): Promise<AuthenticatedProject | null> {
+    if (!rawKey || typeof rawKey !== "string") {
       return null;
     }
 
@@ -45,13 +47,15 @@ export class AuthService {
 
     // Fire-and-forget throttled update of last_used_at (5 minute threshold)
     // Avoids updating the same api_keys row on every individual request.
-    this.db.query(
-      `UPDATE api_keys
+    this.db
+      .query(
+        `UPDATE api_keys
        SET last_used_at = NOW()
        WHERE id = $1
          AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '5 minutes');`,
-      [row.api_key_id]
-    ).catch(() => {});
+        [row.api_key_id],
+      )
+      .catch(() => {});
 
     return {
       id: row.project_id,

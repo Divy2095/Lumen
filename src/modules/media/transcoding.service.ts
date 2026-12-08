@@ -1,11 +1,28 @@
-import { spawn, execFileSync } from 'node:child_process';
-import { open, stat, unlink } from 'node:fs/promises';
-import { defaultFFprobeService, type FFprobeService, type ExtractedMediaMetadata } from './ffprobe.service.js';
-import { normalizeSourceDimensions, resolveTranscodingProfiles, type TranscodingProfileName } from './transcoding-profiles.js';
-import { executableSetting, integerInRange, integerSetting, MAX_CAPTURE_BYTES, MAX_FFMPEG_INTEGER, MAX_TIMER_MS } from '../../config/media-processing.js';
+import { spawn, execFileSync } from "node:child_process";
+import { open, stat, unlink } from "node:fs/promises";
+import {
+  defaultFFprobeService,
+  type FFprobeService,
+  type ExtractedMediaMetadata,
+} from "./ffprobe.service.js";
+import {
+  normalizeSourceDimensions,
+  resolveTranscodingProfiles,
+  type TranscodingProfileName,
+} from "./transcoding-profiles.js";
+import {
+  executableSetting,
+  integerInRange,
+  integerSetting,
+  MAX_CAPTURE_BYTES,
+  MAX_FFMPEG_INTEGER,
+  MAX_TIMER_MS,
+} from "../../config/media-processing.js";
 
 export interface TranscodingServiceOptions {
   ffmpegPath?: string | undefined;
+  /** Fixed arguments passed before FFmpeg flags when using a launcher. */
+  ffmpegArgsPrefix?: readonly string[];
   timeoutMs?: number | undefined;
   maxOutputBytes?: number | undefined;
   maxStderrBytes?: number | undefined;
@@ -32,7 +49,7 @@ export interface TranscodeResult {
   width: number;
   height: number;
   fileSizeBytes: number;
-  mimeType: 'video/mp4';
+  mimeType: "video/mp4";
   durationSeconds: number;
   bitrate: number;
   videoCodec: string;
@@ -40,30 +57,35 @@ export interface TranscodeResult {
 }
 
 export class TranscodingError extends Error {
-  constructor(message: string, public readonly code?: string | undefined) {
+  constructor(
+    message: string,
+    public readonly code?: string | undefined,
+  ) {
     super(message);
-    this.name = 'TranscodingError';
+    this.name = "TranscodingError";
   }
 }
 
 export class TranscodingTimeoutError extends TranscodingError {
-  constructor(message = 'Transcoding process timed out') {
-    super(message, 'TIMEOUT');
-    this.name = 'TranscodingTimeoutError';
+  constructor(message = "Transcoding process timed out") {
+    super(message, "TIMEOUT");
+    this.name = "TranscodingTimeoutError";
   }
 }
 
 export class TranscodingOutputLimitError extends TranscodingError {
-  constructor(message = 'Transcoding output exceeded maximum allowed file size') {
-    super(message, 'OUTPUT_LIMIT_EXCEEDED');
-    this.name = 'TranscodingOutputLimitError';
+  constructor(
+    message = "Transcoding output exceeded maximum allowed file size",
+  ) {
+    super(message, "OUTPUT_LIMIT_EXCEEDED");
+    this.name = "TranscodingOutputLimitError";
   }
 }
 
 export class InvalidMediaError extends TranscodingError {
   constructor(message: string) {
-    super(message, 'INVALID_MEDIA');
-    this.name = 'InvalidMediaError';
+    super(message, "INVALID_MEDIA");
+    this.name = "InvalidMediaError";
   }
 }
 
@@ -76,7 +98,12 @@ export class AsyncSemaphore {
   private queue: (() => void)[] = [];
 
   constructor(public readonly maxConcurrency: number) {
-    integerInRange('AsyncSemaphore maxConcurrency', maxConcurrency, 1, MAX_FFMPEG_INTEGER);
+    integerInRange(
+      "AsyncSemaphore maxConcurrency",
+      maxConcurrency,
+      1,
+      MAX_FFMPEG_INTEGER,
+    );
   }
 
   get activeCount(): number {
@@ -107,7 +134,7 @@ export class AsyncSemaphore {
         reject(signal?.reason);
       };
       const grant = () => {
-        signal?.removeEventListener('abort', abort);
+        signal?.removeEventListener("abort", abort);
         let released = false;
         resolve(() => {
           if (!released) {
@@ -117,7 +144,7 @@ export class AsyncSemaphore {
         });
       };
       this.queue.push(grant);
-      signal?.addEventListener('abort', abort, { once: true });
+      signal?.addEventListener("abort", abort, { once: true });
     });
   }
 
@@ -137,43 +164,49 @@ const cachedH264Encoders = new Map<string, string>();
  * Determines the best available H.264 video encoder on the host.
  * Prefers libx264; falls back to libopenh264 or generic h264 if libx264 is not installed.
  */
-export function getAvailableH264Encoder(ffmpegPath = 'ffmpeg', timeoutMs = 3000): string {
-  executableSetting('FFMPEG_PATH', ffmpegPath, 'ffmpeg');
-  integerInRange('Encoder detection timeout', timeoutMs, 1, MAX_TIMER_MS);
+export function getAvailableH264Encoder(
+  ffmpegPath = "ffmpeg",
+  timeoutMs = 3000,
+  ffmpegArgsPrefix: readonly string[] = [],
+): string {
+  executableSetting("FFMPEG_PATH", ffmpegPath, "ffmpeg");
+  integerInRange("Encoder detection timeout", timeoutMs, 1, MAX_TIMER_MS);
   if (process.env.FFMPEG_VIDEO_ENCODER !== undefined) {
-    return executableSetting('FFMPEG_VIDEO_ENCODER', undefined, 'libx264');
+    return executableSetting("FFMPEG_VIDEO_ENCODER", undefined, "libx264");
   }
-  const cached = cachedH264Encoders.get(ffmpegPath);
+  const cacheKey = JSON.stringify([ffmpegPath, ...ffmpegArgsPrefix]);
+  const cached = cachedH264Encoders.get(cacheKey);
   if (cached) return cached;
 
   try {
-    const output = execFileSync(ffmpegPath, ['-encoders'], {
+    const output = execFileSync(ffmpegPath, [...ffmpegArgsPrefix, "-encoders"], {
       shell: false,
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ["ignore", "pipe", "ignore"],
       timeout: timeoutMs,
-      killSignal: 'SIGKILL',
+      killSignal: "SIGKILL",
       maxBuffer: 1024 * 1024,
-      encoding: 'utf8',
+      encoding: "utf8",
     });
     let encoder: string;
 
-    if (output.includes('libx264')) {
-      encoder = 'libx264';
-    } else if (output.includes('libopenh264')) {
-      encoder = 'libopenh264';
+    if (output.includes("libx264")) {
+      encoder = "libx264";
+    } else if (output.includes("libopenh264")) {
+      encoder = "libopenh264";
     } else {
-      encoder = 'h264';
+      encoder = "h264";
     }
-    cachedH264Encoders.set(ffmpegPath, encoder);
+    cachedH264Encoders.set(cacheKey, encoder);
     return encoder;
   } catch {
     // Preserve the historical fallback, but retry detection after transient failures.
-    return 'libx264';
+    return "libx264";
   }
 }
 
 export class TranscodingService {
   readonly ffmpegPath: string;
+  private readonly ffmpegArgsPrefix: readonly string[];
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
   readonly maxStderrBytes: number;
@@ -183,17 +216,63 @@ export class TranscodingService {
   readonly ffprobeService: FFprobeService;
 
   constructor(options: TranscodingServiceOptions = {}) {
-    this.ffmpegPath = executableSetting('FFMPEG_PATH', options.ffmpegPath, 'ffmpeg');
-    this.timeoutMs = integerSetting('TRANSCODING_TIMEOUT_MS', options.timeoutMs, 120000, MAX_TIMER_MS);
-    this.maxOutputBytes = integerSetting('TRANSCODING_MAX_OUTPUT_BYTES', options.maxOutputBytes, 500 * 1024 * 1024, Number.MAX_SAFE_INTEGER);
-    this.maxStderrBytes = integerSetting('TRANSCODING_MAX_STDERR_BYTES', options.maxStderrBytes, 64 * 1024, MAX_CAPTURE_BYTES, 0);
-    this.threads = integerSetting('TRANSCODING_THREADS', options.threads, 2, MAX_FFMPEG_INTEGER, 0);
-    const concurrencyLimit = integerSetting('TRANSCODING_CONCURRENCY', options.concurrencyLimit, 2, MAX_FFMPEG_INTEGER);
+    this.ffmpegPath = executableSetting(
+      "FFMPEG_PATH",
+      options.ffmpegPath,
+      "ffmpeg",
+    );
+    this.ffmpegArgsPrefix = [...(options.ffmpegArgsPrefix ?? [])];
+    this.timeoutMs = integerSetting(
+      "TRANSCODING_TIMEOUT_MS",
+      options.timeoutMs,
+      120000,
+      MAX_TIMER_MS,
+    );
+    this.maxOutputBytes = integerSetting(
+      "TRANSCODING_MAX_OUTPUT_BYTES",
+      options.maxOutputBytes,
+      500 * 1024 * 1024,
+      Number.MAX_SAFE_INTEGER,
+    );
+    this.maxStderrBytes = integerSetting(
+      "TRANSCODING_MAX_STDERR_BYTES",
+      options.maxStderrBytes,
+      64 * 1024,
+      MAX_CAPTURE_BYTES,
+      0,
+    );
+    this.threads = integerSetting(
+      "TRANSCODING_THREADS",
+      options.threads,
+      2,
+      MAX_FFMPEG_INTEGER,
+      0,
+    );
+    const concurrencyLimit = integerSetting(
+      "TRANSCODING_CONCURRENCY",
+      options.concurrencyLimit,
+      2,
+      MAX_FFMPEG_INTEGER,
+    );
     this.semaphore = options.semaphore ?? new AsyncSemaphore(concurrencyLimit);
-    integerInRange('AsyncSemaphore maxConcurrency', this.semaphore.maxConcurrency, 1, MAX_FFMPEG_INTEGER);
-    this.videoEncoder = options.videoEncoder !== undefined
-      ? executableSetting('FFMPEG_VIDEO_ENCODER', options.videoEncoder, 'libx264')
-      : getAvailableH264Encoder(this.ffmpegPath);
+    integerInRange(
+      "AsyncSemaphore maxConcurrency",
+      this.semaphore.maxConcurrency,
+      1,
+      MAX_FFMPEG_INTEGER,
+    );
+    this.videoEncoder =
+      options.videoEncoder !== undefined
+        ? executableSetting(
+            "FFMPEG_VIDEO_ENCODER",
+            options.videoEncoder,
+            "libx264",
+          )
+        : getAvailableH264Encoder(
+            this.ffmpegPath,
+            undefined,
+            this.ffmpegArgsPrefix,
+          );
     this.ffprobeService = options.ffprobeService ?? defaultFFprobeService;
   }
 
@@ -201,20 +280,36 @@ export class TranscodingService {
    * Transcodes an input video into an MP4 rendition with bounded resource limits,
    * aspect-ratio preserving scaling, even dimensions, AAC audio, and +faststart.
    */
-  async transcodeVideo(options: TranscodeVideoOptions): Promise<TranscodeResult> {
-    const { inputFilePath, outputFilePath, targetWidth, targetHeight, bitrateKbps, hasAudio } = options;
+  async transcodeVideo(
+    options: TranscodeVideoOptions,
+  ): Promise<TranscodeResult> {
+    const {
+      inputFilePath,
+      outputFilePath,
+      targetWidth,
+      targetHeight,
+      bitrateKbps,
+      hasAudio,
+    } = options;
 
-    if (!inputFilePath || typeof inputFilePath !== 'string') {
-      throw new Error('TranscodingService: valid inputFilePath is required');
+    if (!inputFilePath || typeof inputFilePath !== "string") {
+      throw new Error("TranscodingService: valid inputFilePath is required");
     }
-    if (!outputFilePath || typeof outputFilePath !== 'string') {
-      throw new Error('TranscodingService: valid outputFilePath is required');
+    if (!outputFilePath || typeof outputFilePath !== "string") {
+      throw new Error("TranscodingService: valid outputFilePath is required");
     }
-    integerInRange('targetWidth', targetWidth, 2, 16384);
-    integerInRange('targetHeight', targetHeight, 2, 16384);
-    if (targetWidth % 2 || targetHeight % 2) throw new Error('Target dimensions must be even');
-    integerInRange('bitrateKbps', bitrateKbps, 1, Math.floor(MAX_FFMPEG_INTEGER / 2000));
-    if (typeof hasAudio !== 'boolean') throw new Error('hasAudio must be a boolean');
+    integerInRange("targetWidth", targetWidth, 2, 16384);
+    integerInRange("targetHeight", targetHeight, 2, 16384);
+    if (targetWidth % 2 || targetHeight % 2)
+      throw new Error("Target dimensions must be even");
+    integerInRange(
+      "bitrateKbps",
+      bitrateKbps,
+      1,
+      Math.floor(MAX_FFMPEG_INTEGER / 2000),
+    );
+    if (typeof hasAudio !== "boolean")
+      throw new Error("hasAudio must be a boolean");
 
     // Acquire concurrency permit
     const release = await this.semaphore.acquire(options.signal);
@@ -223,19 +318,45 @@ export class TranscodingService {
       const source = await this.ffprobeService.probe(inputFilePath);
       options.signal?.throwIfAborted();
       const sourceDimensions = normalizeSourceDimensions(source.video);
-      if (targetWidth > sourceDimensions.effectiveWidth || targetHeight > sourceDimensions.effectiveHeight) {
-        throw new InvalidMediaError('Rendition would upscale the source');
+      if (
+        targetWidth > sourceDimensions.effectiveWidth ||
+        targetHeight > sourceDimensions.effectiveHeight
+      ) {
+        throw new InvalidMediaError("Rendition would upscale the source");
       }
       if (options.profile !== undefined) {
-        const expected = resolveTranscodingProfiles({ source: source.video, config: { profiles: [options.profile] } }).eligible[0];
-        if (!expected || targetWidth !== expected.targetWidth || targetHeight !== expected.targetHeight) {
-          throw new InvalidMediaError('Rendition dimensions do not match the source profile');
+        const expected = resolveTranscodingProfiles({
+          source: source.video,
+          config: { profiles: [options.profile] },
+        }).eligible[0];
+        if (
+          !expected ||
+          targetWidth !== expected.targetWidth ||
+          targetHeight !== expected.targetHeight
+        ) {
+          throw new InvalidMediaError(
+            "Rendition dimensions do not match the source profile",
+          );
         }
       }
       const expectAudio = hasAudio && Boolean(source.audio);
-      await this.executeFFmpeg(inputFilePath, outputFilePath, targetWidth, targetHeight, bitrateKbps, expectAudio, options.signal);
+      await this.executeFFmpeg(
+        inputFilePath,
+        outputFilePath,
+        targetWidth,
+        targetHeight,
+        bitrateKbps,
+        expectAudio,
+        options.signal,
+      );
       options.signal?.throwIfAborted();
-      const result = await this.validateAndInspectOutput(outputFilePath, targetWidth, targetHeight, expectAudio, source);
+      const result = await this.validateAndInspectOutput(
+        outputFilePath,
+        targetWidth,
+        targetHeight,
+        expectAudio,
+        source,
+      );
       options.signal?.throwIfAborted();
       return result;
     } catch (err) {
@@ -260,69 +381,84 @@ export class TranscodingService {
       abortSignal?.throwIfAborted();
       // Build fixed argument array (no shell interpolation)
       const args: string[] = [
-        '-v', 'error',
-        '-y',
-        '-i', inputFilePath,
-        '-vf', `scale=${targetWidth}:${targetHeight}`,
-        '-c:v', this.videoEncoder,
+        ...this.ffmpegArgsPrefix,
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        inputFilePath,
+        "-vf",
+        `scale=${targetWidth}:${targetHeight}`,
+        "-c:v",
+        this.videoEncoder,
       ];
 
       // Add preset if supported (e.g. libx264)
-      if (this.videoEncoder === 'libx264') {
-        args.push('-preset', 'fast');
+      if (this.videoEncoder === "libx264") {
+        args.push("-preset", "fast");
       }
 
       args.push(
-        '-b:v', `${bitrateKbps}k`,
-        '-maxrate', `${Math.round(bitrateKbps * 1.5)}k`,
-        '-bufsize', `${bitrateKbps * 2}k`,
-        '-pix_fmt', 'yuv420p',
-        '-movflags', '+faststart'
+        "-b:v",
+        `${bitrateKbps}k`,
+        "-maxrate",
+        `${Math.round(bitrateKbps * 1.5)}k`,
+        "-bufsize",
+        `${bitrateKbps * 2}k`,
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
       );
 
       if (this.threads > 0) {
-        args.push('-threads', String(this.threads));
+        args.push("-threads", String(this.threads));
       }
 
       if (hasAudio) {
-        args.push('-c:a', 'aac', '-b:a', '128k', '-ac', '2');
+        args.push("-c:a", "aac", "-b:a", "128k", "-ac", "2");
       } else {
-        args.push('-an');
+        args.push("-an");
       }
 
       // Explicitly specify format 'mp4' to support temp files without .mp4 extension
-      args.push('-f', 'mp4', outputFilePath);
+      args.push("-f", "mp4", outputFilePath);
 
       let proc: ReturnType<typeof spawn>;
       try {
         proc = spawn(this.ffmpegPath, args, {
           shell: false,
-          stdio: ['ignore', 'ignore', 'pipe'],
+          stdio: ["ignore", "ignore", "pipe"],
         });
       } catch (err: any) {
-        return reject(new TranscodingError(`Failed to spawn FFmpeg process: ${err?.message}`, err?.code));
+        return reject(
+          new TranscodingError(
+            `Failed to spawn FFmpeg process: ${err?.message}`,
+            err?.code,
+          ),
+        );
       }
 
-      let stderrAccumulator = '';
+      let stderrAccumulator = "";
       let stderrBytes = 0;
       let isTimedOut = false;
       let isOutputExceeded = false;
       let isSettled = false;
       let abortKillTimer: NodeJS.Timeout | undefined;
       const abort = () => {
-        proc.kill('SIGTERM');
-        abortKillTimer = setTimeout(() => proc.kill('SIGKILL'), 1000);
+        proc.kill("SIGTERM");
+        abortKillTimer = setTimeout(() => proc.kill("SIGKILL"), 1000);
         abortKillTimer.unref();
       };
-      abortSignal?.addEventListener('abort', abort, { once: true });
+      abortSignal?.addEventListener("abort", abort, { once: true });
       if (abortSignal?.aborted) abort();
 
       const timer = setTimeout(() => {
         isTimedOut = true;
-        proc.kill('SIGTERM');
+        proc.kill("SIGTERM");
         const killTimer = setTimeout(() => {
           try {
-            proc.kill('SIGKILL');
+            proc.kill("SIGKILL");
           } catch {}
         }, 1000);
         killTimer.unref();
@@ -335,10 +471,10 @@ export class TranscodingService {
           if (s.size > this.maxOutputBytes) {
             isOutputExceeded = true;
             cleanupMonitoring();
-            proc.kill('SIGTERM');
+            proc.kill("SIGTERM");
             const killTimer = setTimeout(() => {
               try {
-                proc.kill('SIGKILL');
+                proc.kill("SIGKILL");
               } catch {}
             }, 1000);
             killTimer.unref();
@@ -350,29 +486,33 @@ export class TranscodingService {
       sizeCheckInterval.unref();
 
       const cleanupMonitoring = () => {
-        abortSignal?.removeEventListener('abort', abort);
+        abortSignal?.removeEventListener("abort", abort);
         clearTimeout(abortKillTimer);
         clearTimeout(timer);
         clearInterval(sizeCheckInterval);
       };
 
-      proc.stderr?.on('data', (chunk: Buffer) => {
+      proc.stderr?.on("data", (chunk: Buffer) => {
         if (stderrBytes < this.maxStderrBytes) {
           const remaining = this.maxStderrBytes - stderrBytes;
           const slice = chunk.subarray(0, remaining);
-          stderrAccumulator += slice.toString('utf8');
+          stderrAccumulator += slice.toString("utf8");
           stderrBytes += slice.length;
         }
       });
 
-      proc.on('error', (err) => {
+      proc.on("error", (err) => {
         if (isSettled) return;
         isSettled = true;
         cleanupMonitoring();
-        reject(new TranscodingError(`FFmpeg process execution failed: ${err.message}`));
+        reject(
+          new TranscodingError(
+            `FFmpeg process execution failed: ${err.message}`,
+          ),
+        );
       });
 
-      proc.on('close', (code, signal) => {
+      proc.on("close", (code, signal) => {
         if (isSettled) return;
         isSettled = true;
         cleanupMonitoring();
@@ -382,30 +522,44 @@ export class TranscodingService {
         if (isOutputExceeded) {
           return reject(
             new TranscodingOutputLimitError(
-              `Transcoding output exceeded maximum allowed size of ${this.maxOutputBytes} bytes`
-            )
+              `Transcoding output exceeded maximum allowed size of ${this.maxOutputBytes} bytes`,
+            ),
           );
         }
 
-        if (isTimedOut || signal === 'SIGTERM' || signal === 'SIGKILL') {
+        if (isTimedOut || signal === "SIGTERM" || signal === "SIGKILL") {
           return reject(
-            new TranscodingTimeoutError(`Transcoding process exceeded timeout of ${this.timeoutMs}ms`)
+            new TranscodingTimeoutError(
+              `Transcoding process exceeded timeout of ${this.timeoutMs}ms`,
+            ),
           );
         }
 
         if (code !== 0) {
           // Sanitize internal file paths from stderr
           const sanitizedStderr = stderrAccumulator
-            .replace(new RegExp(inputFilePath.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&'), 'g'), '[media-file]')
-            .replace(new RegExp(outputFilePath.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&'), 'g'), '[output-file]')
+            .replace(
+              new RegExp(
+                inputFilePath.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&"),
+                "g",
+              ),
+              "[media-file]",
+            )
+            .replace(
+              new RegExp(
+                outputFilePath.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&"),
+                "g",
+              ),
+              "[output-file]",
+            )
             .trim();
 
           return reject(
             new InvalidMediaError(
               `FFmpeg transcoding failed (exit code ${code}): ${
-                sanitizedStderr || 'Invalid media input or corrupt container'
-              }`
-            )
+                sanitizedStderr || "Invalid media input or corrupt container"
+              }`,
+            ),
           );
         }
 
@@ -425,47 +579,83 @@ export class TranscodingService {
     try {
       fileStat = await stat(outputFilePath);
     } catch {
-      throw new InvalidMediaError('FFmpeg completed but output file was not found');
+      throw new InvalidMediaError(
+        "FFmpeg completed but output file was not found",
+      );
     }
 
-    if (!fileStat.isFile() || !Number.isSafeInteger(fileStat.size) || fileStat.size === 0) {
+    if (
+      !fileStat.isFile() ||
+      !Number.isSafeInteger(fileStat.size) ||
+      fileStat.size === 0
+    ) {
       await unlink(outputFilePath).catch(() => {});
-      throw new InvalidMediaError('Generated video must be a nonempty regular file');
+      throw new InvalidMediaError(
+        "Generated video must be a nonempty regular file",
+      );
     }
 
     if (fileStat.size > this.maxOutputBytes) {
       await unlink(outputFilePath).catch(() => {});
       throw new TranscodingOutputLimitError(
-        `Generated video exceeded maximum allowed size of ${this.maxOutputBytes} bytes (${fileStat.size} bytes)`
+        `Generated video exceeded maximum allowed size of ${this.maxOutputBytes} bytes (${fileStat.size} bytes)`,
       );
     }
 
     // Inspect output using ffprobe to verify valid container, video stream, and dimensions
     try {
-      const file = await open(outputFilePath, 'r');
+      const file = await open(outputFilePath, "r");
       try {
         const read = await file.read(Buffer.alloc(1), 0, 1, 0);
-        if (read.bytesRead !== 1) throw new InvalidMediaError('Generated video is unreadable');
-      } finally { await file.close(); }
-      const probeRes = await this.ffprobeService.probe(outputFilePath);
-      if (!probeRes || typeof probeRes.containerFormat !== 'string' ||
-          !probeRes.containerFormat.split(',').map((name) => name.trim()).includes('mp4') || probeRes.containerBrand === 'qt') {
-        throw new InvalidMediaError('Transcoded output is not an MP4 container');
+        if (read.bytesRead !== 1)
+          throw new InvalidMediaError("Generated video is unreadable");
+      } finally {
+        await file.close();
       }
-      if (!probeRes.video || probeRes.video.codec !== 'h264') {
-        throw new InvalidMediaError('Transcoded output must contain H.264 video');
+      const probeRes = await this.ffprobeService.probe(outputFilePath);
+      if (
+        !probeRes ||
+        typeof probeRes.containerFormat !== "string" ||
+        !probeRes.containerFormat
+          .split(",")
+          .map((name) => name.trim())
+          .includes("mp4") ||
+        probeRes.containerBrand === "qt"
+      ) {
+        throw new InvalidMediaError(
+          "Transcoded output is not an MP4 container",
+        );
+      }
+      if (!probeRes.video || probeRes.video.codec !== "h264") {
+        throw new InvalidMediaError(
+          "Transcoded output must contain H.264 video",
+        );
       }
       const dimensions = normalizeSourceDimensions(probeRes.video);
       const sourceDimensions = normalizeSourceDimensions(source.video);
-      if (dimensions.effectiveWidth !== expectedWidth || dimensions.effectiveHeight !== expectedHeight ||
-          dimensions.effectiveWidth > sourceDimensions.effectiveWidth || dimensions.effectiveHeight > sourceDimensions.effectiveHeight) {
-        throw new InvalidMediaError('Transcoded dimensions do not match the expected rendition or would upscale the source');
+      if (
+        dimensions.effectiveWidth !== expectedWidth ||
+        dimensions.effectiveHeight !== expectedHeight ||
+        dimensions.effectiveWidth > sourceDimensions.effectiveWidth ||
+        dimensions.effectiveHeight > sourceDimensions.effectiveHeight
+      ) {
+        throw new InvalidMediaError(
+          "Transcoded dimensions do not match the expected rendition or would upscale the source",
+        );
       }
-      if ((expectAudio && probeRes.audio?.codec !== 'aac') || (!expectAudio && probeRes.audio !== undefined)) {
-        throw new InvalidMediaError('Transcoded audio does not match the expected AAC or video-only output');
+      if (
+        (expectAudio && probeRes.audio?.codec !== "aac") ||
+        (!expectAudio && probeRes.audio !== undefined)
+      ) {
+        throw new InvalidMediaError(
+          "Transcoded audio does not match the expected AAC or video-only output",
+        );
       }
-      if (!Number.isFinite(probeRes.durationSeconds) || probeRes.durationSeconds <= 0) {
-        throw new InvalidMediaError('Transcoded output has no valid duration');
+      if (
+        !Number.isFinite(probeRes.durationSeconds) ||
+        probeRes.durationSeconds <= 0
+      ) {
+        throw new InvalidMediaError("Transcoded output has no valid duration");
       }
 
       return {
@@ -473,16 +663,18 @@ export class TranscodingService {
         width: dimensions.effectiveWidth,
         height: dimensions.effectiveHeight,
         fileSizeBytes: fileStat.size,
-        mimeType: 'video/mp4',
+        mimeType: "video/mp4",
         durationSeconds: probeRes.durationSeconds,
-        bitrate: probeRes.bitrate ?? Math.round((fileStat.size * 8) / (probeRes.durationSeconds || 1)),
+        bitrate:
+          probeRes.bitrate ??
+          Math.round((fileStat.size * 8) / (probeRes.durationSeconds || 1)),
         videoCodec: probeRes.video.codec,
         audioCodec: probeRes.audio?.codec ?? null,
       };
     } catch (probeErr: any) {
       if (probeErr instanceof TranscodingError) throw probeErr;
       throw new InvalidMediaError(
-        `Failed to validate transcoded video file: ${probeErr?.message || 'corrupt container'}`
+        `Failed to validate transcoded video file: ${probeErr?.message || "corrupt container"}`,
       );
     }
   }

@@ -1,6 +1,6 @@
-import type { JWTPayload } from 'jose';
+import type { JWTPayload } from "jose";
 
-export const clerkProvider = 'clerk' as const;
+export const clerkProvider = "clerk" as const;
 
 const clerkSubject = /^user_[A-Za-z0-9]{1,250}$/;
 
@@ -9,7 +9,7 @@ const clerkSubject = /^user_[A-Za-z0-9]{1,250}$/;
  * only a verified session token may be used for authorization.
  */
 export function isClerkSubject(value: unknown): value is string {
-  return typeof value === 'string' && clerkSubject.test(value);
+  return typeof value === "string" && clerkSubject.test(value);
 }
 
 export function hasRejectedActorClaim(payload: JWTPayload): boolean {

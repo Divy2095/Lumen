@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process';
-import { stat, unlink, open } from 'node:fs/promises';
+import { spawn } from "node:child_process";
+import { stat, unlink, open } from "node:fs/promises";
 
 export interface FFmpegOptions {
   ffmpegPath?: string | undefined;
@@ -12,35 +12,38 @@ export interface ThumbnailResult {
   width: number;
   height: number;
   fileSizeBytes: number;
-  mimeType: 'image/jpeg';
+  mimeType: "image/jpeg";
   timestamp: number;
 }
 
 export class FFmpegError extends Error {
-  constructor(message: string, public readonly code?: string | undefined) {
+  constructor(
+    message: string,
+    public readonly code?: string | undefined,
+  ) {
     super(message);
-    this.name = 'FFmpegError';
+    this.name = "FFmpegError";
   }
 }
 
 export class FFmpegTimeoutError extends FFmpegError {
-  constructor(message = 'FFmpeg process timed out') {
-    super(message, 'TIMEOUT');
-    this.name = 'FFmpegTimeoutError';
+  constructor(message = "FFmpeg process timed out") {
+    super(message, "TIMEOUT");
+    this.name = "FFmpegTimeoutError";
   }
 }
 
 export class FFmpegOutputLimitError extends FFmpegError {
-  constructor(message = 'FFmpeg output exceeded maximum file size limit') {
-    super(message, 'OUTPUT_LIMIT_EXCEEDED');
-    this.name = 'FFmpegOutputLimitError';
+  constructor(message = "FFmpeg output exceeded maximum file size limit") {
+    super(message, "OUTPUT_LIMIT_EXCEEDED");
+    this.name = "FFmpegOutputLimitError";
   }
 }
 
 export class InvalidMediaError extends FFmpegError {
   constructor(message: string) {
-    super(message, 'INVALID_MEDIA');
-    this.name = 'InvalidMediaError';
+    super(message, "INVALID_MEDIA");
+    this.name = "InvalidMediaError";
   }
 }
 
@@ -50,7 +53,7 @@ export class InvalidMediaError extends FFmpegError {
  */
 export function calculateThumbnailTimestamp(
   durationSeconds: number,
-  requestedOffset?: number | undefined
+  requestedOffset?: number | undefined,
 ): number {
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
     return 0;
@@ -76,7 +79,9 @@ export function calculateThumbnailTimestamp(
  * Parses image width and height directly from a JPEG buffer header.
  * Validates magic bytes (0xFF, 0xD8) and SOF markers (SOF0, SOF1, SOF2).
  */
-export function parseJpegDimensions(buffer: Buffer): { width: number; height: number } | null {
+export function parseJpegDimensions(
+  buffer: Buffer,
+): { width: number; height: number } | null {
   if (buffer.length < 4 || buffer[0] !== 0xff || buffer[1] !== 0xd8) {
     return null; // Not a valid JPEG
   }
@@ -117,13 +122,18 @@ export class FFmpegService {
   readonly maxOutputBytes: number;
 
   constructor(options: FFmpegOptions = {}) {
-    this.ffmpegPath = options.ffmpegPath ?? (process.env.FFMPEG_PATH || 'ffmpeg');
+    this.ffmpegPath =
+      options.ffmpegPath ?? (process.env.FFMPEG_PATH || "ffmpeg");
     this.timeoutMs =
       options.timeoutMs ??
-      (process.env.FFMPEG_TIMEOUT_MS ? parseInt(process.env.FFMPEG_TIMEOUT_MS, 10) : 10000);
+      (process.env.FFMPEG_TIMEOUT_MS
+        ? parseInt(process.env.FFMPEG_TIMEOUT_MS, 10)
+        : 10000);
     this.maxOutputBytes =
       options.maxOutputBytes ??
-      (process.env.FFMPEG_MAX_OUTPUT_BYTES ? parseInt(process.env.FFMPEG_MAX_OUTPUT_BYTES, 10) : 5 * 1024 * 1024);
+      (process.env.FFMPEG_MAX_OUTPUT_BYTES
+        ? parseInt(process.env.FFMPEG_MAX_OUTPUT_BYTES, 10)
+        : 5 * 1024 * 1024);
   }
 
   /**
@@ -139,16 +149,19 @@ export class FFmpegService {
   async extractThumbnail(
     inputFilePath: string,
     outputFilePath: string,
-    seekSeconds: number
+    seekSeconds: number,
   ): Promise<ThumbnailResult> {
-    if (!inputFilePath || typeof inputFilePath !== 'string') {
-      throw new Error('FFmpegService: valid inputFilePath is required');
+    if (!inputFilePath || typeof inputFilePath !== "string") {
+      throw new Error("FFmpegService: valid inputFilePath is required");
     }
-    if (!outputFilePath || typeof outputFilePath !== 'string') {
-      throw new Error('FFmpegService: valid outputFilePath is required');
+    if (!outputFilePath || typeof outputFilePath !== "string") {
+      throw new Error("FFmpegService: valid outputFilePath is required");
     }
 
-    const seekTime = Math.max(0, Number.isFinite(seekSeconds) ? seekSeconds : 0);
+    const seekTime = Math.max(
+      0,
+      Number.isFinite(seekSeconds) ? seekSeconds : 0,
+    );
 
     try {
       await this.executeFFmpeg(inputFilePath, outputFilePath, seekTime);
@@ -162,28 +175,28 @@ export class FFmpegService {
   private executeFFmpeg(
     inputFilePath: string,
     outputFilePath: string,
-    seekSeconds: number
+    seekSeconds: number,
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       // Fixed argument array - never uses shell interpolation
       const args = [
-        '-v',
-        'error',
-        '-ss',
+        "-v",
+        "error",
+        "-ss",
         String(seekSeconds),
-        '-i',
+        "-i",
         inputFilePath,
-        '-frames:v',
-        '1',
-        '-vf',
+        "-frames:v",
+        "1",
+        "-vf",
         "scale='min(640,iw)':'min(360,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        '-f',
-        'image2',
-        '-vcodec',
-        'mjpeg',
-        '-update',
-        '1',
-        '-y',
+        "-f",
+        "image2",
+        "-vcodec",
+        "mjpeg",
+        "-update",
+        "1",
+        "-y",
         outputFilePath,
       ];
 
@@ -191,13 +204,18 @@ export class FFmpegService {
       try {
         proc = spawn(this.ffmpegPath, args, {
           shell: false,
-          stdio: ['ignore', 'ignore', 'pipe'],
+          stdio: ["ignore", "ignore", "pipe"],
         });
       } catch (err: any) {
-        return reject(new FFmpegError(`Failed to spawn FFmpeg process: ${err?.message}`, err?.code));
+        return reject(
+          new FFmpegError(
+            `Failed to spawn FFmpeg process: ${err?.message}`,
+            err?.code,
+          ),
+        );
       }
 
-      let stderrAccumulator = '';
+      let stderrAccumulator = "";
       let stderrBytes = 0;
       let isTimedOut = false;
       let isOutputExceeded = false;
@@ -205,7 +223,7 @@ export class FFmpegService {
 
       const timer = setTimeout(() => {
         isTimedOut = true;
-        proc.kill('SIGKILL');
+        proc.kill("SIGKILL");
       }, this.timeoutMs);
       timer.unref();
 
@@ -215,7 +233,7 @@ export class FFmpegService {
           if (s.size > this.maxOutputBytes) {
             isOutputExceeded = true;
             cleanupMonitoring();
-            proc.kill('SIGKILL');
+            proc.kill("SIGKILL");
           }
         } catch {
           // File may not exist yet during initial seeking
@@ -229,27 +247,37 @@ export class FFmpegService {
       };
 
       if (proc.stderr) {
-        proc.stderr.on('data', (chunk: Buffer) => {
+        proc.stderr.on("data", (chunk: Buffer) => {
           stderrBytes += chunk.length;
           // Bound stderr capture to 64 KB to prevent memory exhaustion
           if (stderrBytes <= 65536) {
-            stderrAccumulator += chunk.toString('utf8');
+            stderrAccumulator += chunk.toString("utf8");
           }
         });
       }
 
-      proc.on('error', (err: NodeJS.ErrnoException) => {
+      proc.on("error", (err: NodeJS.ErrnoException) => {
         if (isSettled) return;
         isSettled = true;
         cleanupMonitoring();
-        if (err.code === 'ENOENT') {
-          reject(new FFmpegError(`FFmpeg executable not found at "${this.ffmpegPath}"`, 'ENOENT'));
+        if (err.code === "ENOENT") {
+          reject(
+            new FFmpegError(
+              `FFmpeg executable not found at "${this.ffmpegPath}"`,
+              "ENOENT",
+            ),
+          );
         } else {
-          reject(new FFmpegError(`FFmpeg process execution error: ${err.message}`, err.code));
+          reject(
+            new FFmpegError(
+              `FFmpeg process execution error: ${err.message}`,
+              err.code,
+            ),
+          );
         }
       });
 
-      proc.on('close', (code) => {
+      proc.on("close", (code) => {
         if (isSettled) return;
         isSettled = true;
         cleanupMonitoring();
@@ -257,30 +285,44 @@ export class FFmpegService {
         if (isOutputExceeded) {
           return reject(
             new FFmpegOutputLimitError(
-              `Generated thumbnail exceeded maximum allowed size of ${this.maxOutputBytes} bytes`
-            )
+              `Generated thumbnail exceeded maximum allowed size of ${this.maxOutputBytes} bytes`,
+            ),
           );
         }
 
         if (isTimedOut) {
           return reject(
-            new FFmpegTimeoutError(`FFmpeg process exceeded execution timeout of ${this.timeoutMs}ms`)
+            new FFmpegTimeoutError(
+              `FFmpeg process exceeded execution timeout of ${this.timeoutMs}ms`,
+            ),
           );
         }
 
         if (code !== 0) {
           // Sanitize stderr to strip internal file paths
           const sanitizedStderr = stderrAccumulator
-            .replace(new RegExp(inputFilePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), '[media-file]')
-            .replace(new RegExp(outputFilePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), '[output-file]')
+            .replace(
+              new RegExp(
+                inputFilePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+                "g",
+              ),
+              "[media-file]",
+            )
+            .replace(
+              new RegExp(
+                outputFilePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+                "g",
+              ),
+              "[output-file]",
+            )
             .trim();
 
           return reject(
             new InvalidMediaError(
               `FFmpeg thumbnail extraction failed (exit code ${code}): ${
-                sanitizedStderr || 'Invalid media input or corrupt container'
-              }`
-            )
+                sanitizedStderr || "Invalid media input or corrupt container"
+              }`,
+            ),
           );
         }
 
@@ -291,24 +333,28 @@ export class FFmpegService {
 
   private async validateAndInspectThumbnail(
     outputFilePath: string,
-    seekSeconds: number
+    seekSeconds: number,
   ): Promise<ThumbnailResult> {
     let fileStat;
     try {
       fileStat = await stat(outputFilePath);
     } catch {
-      throw new InvalidMediaError('FFmpeg completed but thumbnail output file was not found');
+      throw new InvalidMediaError(
+        "FFmpeg completed but thumbnail output file was not found",
+      );
     }
 
     if (fileStat.size === 0) {
       await unlink(outputFilePath).catch(() => {});
-      throw new InvalidMediaError('Generated thumbnail image is empty (0 bytes)');
+      throw new InvalidMediaError(
+        "Generated thumbnail image is empty (0 bytes)",
+      );
     }
 
     if (fileStat.size > this.maxOutputBytes) {
       await unlink(outputFilePath).catch(() => {});
       throw new FFmpegOutputLimitError(
-        `Generated thumbnail exceeded maximum allowed size of ${this.maxOutputBytes} bytes (${fileStat.size} bytes)`
+        `Generated thumbnail exceeded maximum allowed size of ${this.maxOutputBytes} bytes (${fileStat.size} bytes)`,
       );
     }
 
@@ -316,7 +362,7 @@ export class FFmpegService {
     let headerBuffer = Buffer.alloc(Math.min(4096, fileStat.size));
     let fileHandle;
     try {
-      fileHandle = await open(outputFilePath, 'r');
+      fileHandle = await open(outputFilePath, "r");
       await fileHandle.read(headerBuffer, 0, headerBuffer.length, 0);
     } finally {
       if (fileHandle) {
@@ -327,7 +373,7 @@ export class FFmpegService {
     const dimensions = parseJpegDimensions(headerBuffer);
     if (!dimensions || dimensions.width <= 0 || dimensions.height <= 0) {
       await unlink(outputFilePath).catch(() => {});
-      throw new InvalidMediaError('Generated file is not a valid JPEG image');
+      throw new InvalidMediaError("Generated file is not a valid JPEG image");
     }
 
     return {
@@ -335,7 +381,7 @@ export class FFmpegService {
       width: dimensions.width,
       height: dimensions.height,
       fileSizeBytes: fileStat.size,
-      mimeType: 'image/jpeg',
+      mimeType: "image/jpeg",
       timestamp: seekSeconds,
     };
   }

@@ -1,8 +1,8 @@
-import { type Job } from 'bullmq';
-import type { Pool, PoolClient } from 'pg';
-import { uuidv7 } from 'uuidv7';
-import { JobLease, RetryProcessingError } from './job-lease.js';
-import { integerInRange, MAX_TIMER_MS } from '../config/media-processing.js';
+import { type Job } from "bullmq";
+import type { Pool, PoolClient } from "pg";
+import { uuidv7 } from "uuidv7";
+import { JobLease, RetryProcessingError } from "./job-lease.js";
+import { integerInRange, MAX_TIMER_MS } from "../config/media-processing.js";
 import {
   TEST_JOB_NAME,
   EXTRACT_METADATA_JOB,
@@ -14,23 +14,29 @@ import {
   type TestJobPayload,
   type ProcessingJobPayload,
   type ProcessingJobResult,
-} from './queue.js';
-import { defaultFFprobeService, type FFprobeService } from '../modules/media/ffprobe.service.js';
+} from "./queue.js";
+import {
+  defaultFFprobeService,
+  type FFprobeService,
+} from "../modules/media/ffprobe.service.js";
 import {
   defaultFFmpegService,
   calculateThumbnailTimestamp,
   type FFmpegService,
-} from '../modules/media/ffmpeg.service.js';
-import { defaultStorageService, type StorageService } from '../shared/storage/local-storage.service.js';
+} from "../modules/media/ffmpeg.service.js";
+import {
+  defaultStorageService,
+  type StorageService,
+} from "../shared/storage/local-storage.service.js";
 import {
   resolveTranscodingProfiles,
   type TranscodingConfig,
   type TranscodingProfileName,
-} from '../modules/media/transcoding-profiles.js';
+} from "../modules/media/transcoding-profiles.js";
 import {
   defaultTranscodingService,
   type TranscodingService,
-} from '../modules/media/transcoding.service.js';
+} from "../modules/media/transcoding.service.js";
 
 export interface ProcessJobOptions {
   signal?: AbortSignal | undefined;
@@ -40,7 +46,9 @@ export interface ProcessJobOptions {
   ffmpegService?: FFmpegService | undefined;
   transcodingService?: TranscodingService | undefined;
   storageService?: StorageService | undefined;
-  onBeforeCompletionCommit?: ((client: PoolClient) => Promise<void>) | undefined;
+  onBeforeCompletionCommit?:
+    | ((client: PoolClient) => Promise<void>)
+    | undefined;
 }
 
 /**
@@ -52,7 +60,7 @@ export interface ProcessJobOptions {
 export async function processJob(
   job: Job<LumenJobPayload, LumenJobResult>,
   db?: Pool,
-  options: ProcessJobOptions = {}
+  options: ProcessJobOptions = {},
 ): Promise<LumenJobResult> {
   const startTime = Date.now();
 
@@ -81,12 +89,19 @@ export async function processJob(
       const data = job.data as ProcessingJobPayload;
 
       // 1. Validate payload structure
-      if (!data || typeof data !== 'object') {
-        throw new Error(`Invalid processing job payload: payload must be an object`);
-      }
-      if (!data.jobId || !data.projectId || !data.mediaAssetId || !data.operation) {
+      if (!data || typeof data !== "object") {
         throw new Error(
-          `Invalid processing job payload: missing required fields (jobId, projectId, mediaAssetId, operation)`
+          `Invalid processing job payload: payload must be an object`,
+        );
+      }
+      if (
+        !data.jobId ||
+        !data.projectId ||
+        !data.mediaAssetId ||
+        !data.operation
+      ) {
+        throw new Error(
+          `Invalid processing job payload: missing required fields (jobId, projectId, mediaAssetId, operation)`,
         );
       }
 
@@ -95,7 +110,7 @@ export async function processJob(
         const leaseToken = uuidv7();
         const workerId = options.workerId ?? `worker-${uuidv7().slice(0, 8)}`;
         const leaseDurationMs = options.leaseDurationMs ?? 60000;
-        integerInRange('leaseDurationMs', leaseDurationMs, 1, MAX_TIMER_MS);
+        integerInRange("leaseDurationMs", leaseDurationMs, 1, MAX_TIMER_MS);
         const claimStartedAt = performance.now();
 
         // Atomically claim the job. Only succeeds if:
@@ -151,16 +166,16 @@ export async function processJob(
           const existing = inspectRes.rows[0];
           if (!existing) {
             throw new Error(
-              `Processing job "${data.jobId}" for project "${data.projectId}" not found in database`
+              `Processing job "${data.jobId}" for project "${data.projectId}" not found in database`,
             );
           }
 
-          if (existing.status === 'completed') {
+          if (existing.status === "completed") {
             return {
               jobId: data.jobId,
               mediaAssetId: data.mediaAssetId,
               operation: data.operation,
-              status: 'already_completed',
+              status: "already_completed",
               durationMs: Date.now() - startTime,
             };
           }
@@ -174,30 +189,35 @@ export async function processJob(
                WHERE id = $1 AND project_id = $2 AND current_attempt_number >= 3
                  AND (status = 'queued' OR (status = 'processing' AND lease_expires_at < clock_timestamp()))
                RETURNING id;`,
-              [data.jobId, data.projectId]
+              [data.jobId, data.projectId],
             );
             if (reaped.rowCount === 1) {
-              return { jobId: data.jobId, mediaAssetId: data.mediaAssetId,
-                operation: data.operation, status: 'failed', durationMs: Date.now() - startTime };
+              return {
+                jobId: data.jobId,
+                mediaAssetId: data.mediaAssetId,
+                operation: data.operation,
+                status: "failed",
+                durationMs: Date.now() - startTime,
+              };
             }
           }
 
-          if (existing.status === 'cancelled') {
+          if (existing.status === "cancelled") {
             return {
               jobId: data.jobId,
               mediaAssetId: data.mediaAssetId,
               operation: data.operation,
-              status: 'cancelled',
+              status: "cancelled",
               durationMs: Date.now() - startTime,
             };
           }
 
-          if (existing.status === 'failed') {
+          if (existing.status === "failed") {
             return {
               jobId: data.jobId,
               mediaAssetId: data.mediaAssetId,
               operation: data.operation,
-              status: 'failed',
+              status: "failed",
               durationMs: Date.now() - startTime,
             };
           }
@@ -207,9 +227,17 @@ export async function processJob(
 
         const claimedJob = claimResult.rows[0]!;
 
-        const lease = data.operation === 'transcode'
-          ? new JobLease(db, data.jobId, leaseToken, leaseDurationMs, claimStartedAt, options.signal)
-          : undefined;
+        const lease =
+          data.operation === "transcode"
+            ? new JobLease(
+                db,
+                data.jobId,
+                leaseToken,
+                leaseDurationMs,
+                claimStartedAt,
+                options.signal,
+              )
+            : undefined;
 
         try {
           lease?.assertOwned();
@@ -219,10 +247,15 @@ export async function processJob(
             `INSERT INTO job_attempts (
                id, job_id, attempt_number, status, fencing_token, started_at
              ) VALUES ($1, $2, $3, 'processing', $4, NOW());`,
-            [attemptId, claimedJob.id, claimedJob.current_attempt_number, leaseToken]
+            [
+              attemptId,
+              claimedJob.id,
+              claimedJob.current_attempt_number,
+              leaseToken,
+            ],
           );
 
-          if (data.operation === 'extract_metadata') {
+          if (data.operation === "extract_metadata") {
             // Real FFprobe execution
             const assetRes = await db.query<{
               id: string;
@@ -234,19 +267,23 @@ export async function processJob(
               `SELECT id, project_id, storage_key, status, transcoding_config
                FROM media_assets
                WHERE id = $1 AND project_id = $2;`,
-              [data.mediaAssetId, data.projectId]
+              [data.mediaAssetId, data.projectId],
             );
 
             const asset = assetRes.rows[0];
             if (!asset) {
-              throw new Error(`Media asset "${data.mediaAssetId}" not found for project "${data.projectId}"`);
+              throw new Error(
+                `Media asset "${data.mediaAssetId}" not found for project "${data.projectId}"`,
+              );
             }
 
             const storage = options.storageService ?? defaultStorageService;
             const filePath = storage.resolvePath(asset.storage_key);
             const exists = await storage.fileExists(filePath);
             if (!exists) {
-              throw new Error(`Media file not found at storage path for asset "${data.mediaAssetId}"`);
+              throw new Error(
+                `Media file not found at storage path for asset "${data.mediaAssetId}"`,
+              );
             }
 
             const ffprobe = options.ffprobeService ?? defaultFFprobeService;
@@ -267,12 +304,12 @@ export async function processJob(
             // Strict lock hierarchy: media_assets FOR UPDATE -> processing_jobs FOR UPDATE -> child tables.
             const client = await db.connect();
             try {
-              await client.query('BEGIN');
+              await client.query("BEGIN");
 
               // 1. Lock media_assets to serialize concurrent modifications for this media asset
               await client.query(
                 `SELECT id FROM media_assets WHERE id = $1 FOR UPDATE;`,
-                [data.mediaAssetId]
+                [data.mediaAssetId],
               );
 
               // 2. Validate lease ownership and lock the processing job row at transaction start
@@ -280,12 +317,12 @@ export async function processJob(
                 `SELECT id FROM processing_jobs
                  WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
                  FOR UPDATE;`,
-                [data.jobId, leaseToken]
+                [data.jobId, leaseToken],
               );
 
               if (!lockJobRes.rowCount || lockJobRes.rowCount === 0) {
                 throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion transaction could begin`
+                  `Worker lease expired or was revoked for job "${data.jobId}" before completion transaction could begin`,
                 );
               }
 
@@ -329,7 +366,7 @@ export async function processJob(
                     skipped_profiles: profileResolution.skipped,
                   }),
                   data.projectId,
-                ]
+                ],
               );
 
               // 4. Query existing transcode jobs for this asset to ensure idempotency against retries
@@ -337,12 +374,14 @@ export async function processJob(
                 `SELECT parameters->>'profile' AS profile
                  FROM processing_jobs
                  WHERE media_asset_id = $1 AND operation = 'transcode';`,
-                [data.mediaAssetId]
+                [data.mediaAssetId],
               );
-              const existingProfiles = new Set(existingJobsRes.rows.map((r) => r.profile));
+              const existingProfiles = new Set(
+                existingJobsRes.rows.map((r) => r.profile),
+              );
 
               // 5. Create processing_jobs and outbox_events for every eligible rendition
-              if (profileResolution.mode !== 'disabled') {
+              if (profileResolution.mode !== "disabled") {
                 for (const el of profileResolution.eligible) {
                   if (existingProfiles.has(el.profile)) {
                     continue; // Idempotent: already scheduled, do not duplicate
@@ -368,7 +407,12 @@ export async function processJob(
                        created_at
                      )
                      VALUES ($1, $2, $3, 'transcode', $4, 'queued', 0, NOW());`,
-                    [renditionJobId, data.projectId, data.mediaAssetId, JSON.stringify(jobParams)]
+                    [
+                      renditionJobId,
+                      data.projectId,
+                      data.mediaAssetId,
+                      JSON.stringify(jobParams),
+                    ],
                   );
 
                   const outboxEventId = uuidv7();
@@ -376,7 +420,7 @@ export async function processJob(
                     jobId: renditionJobId,
                     projectId: data.projectId,
                     mediaAssetId: data.mediaAssetId,
-                    operation: 'transcode',
+                    operation: "transcode",
                     parameters: jobParams,
                   };
 
@@ -390,7 +434,11 @@ export async function processJob(
                        created_at
                      )
                      VALUES ($1, 'processing_job', $2, 'processing_job.created', $3, NOW());`,
-                    [outboxEventId, renditionJobId, JSON.stringify(outboxPayload)]
+                    [
+                      outboxEventId,
+                      renditionJobId,
+                      JSON.stringify(outboxPayload),
+                    ],
                   );
                 }
               }
@@ -411,12 +459,15 @@ export async function processJob(
                      completed_at = clock_timestamp()
                  WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
                  RETURNING id;`,
-                [data.jobId, leaseToken]
+                [data.jobId, leaseToken],
               );
 
-              if (!completeJobResult.rowCount || completeJobResult.rowCount === 0) {
+              if (
+                !completeJobResult.rowCount ||
+                completeJobResult.rowCount === 0
+              ) {
                 throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion could be committed`
+                  `Worker lease expired or was revoked for job "${data.jobId}" before completion could be committed`,
                 );
               }
 
@@ -426,17 +477,17 @@ export async function processJob(
                  SET status = 'completed',
                      completed_at = clock_timestamp()
                  WHERE job_id = $1 AND attempt_number = $2 AND fencing_token = $3;`,
-                [data.jobId, claimedJob.current_attempt_number, leaseToken]
+                [data.jobId, claimedJob.current_attempt_number, leaseToken],
               );
 
-              await client.query('COMMIT');
+              await client.query("COMMIT");
             } catch (txErr) {
-              await client.query('ROLLBACK').catch(() => {});
+              await client.query("ROLLBACK").catch(() => {});
               throw txErr;
             } finally {
               client.release();
             }
-          } else if (data.operation === 'generate_thumbnail') {
+          } else if (data.operation === "generate_thumbnail") {
             // Real FFmpeg thumbnail generation
             const assetRes = await db.query<{
               id: string;
@@ -448,24 +499,34 @@ export async function processJob(
               `SELECT id, project_id, storage_key, duration_seconds, status
                FROM media_assets
                WHERE id = $1 AND project_id = $2;`,
-              [data.mediaAssetId, data.projectId]
+              [data.mediaAssetId, data.projectId],
             );
 
             const asset = assetRes.rows[0];
             if (!asset) {
-              throw new Error(`Media asset "${data.mediaAssetId}" not found for project "${data.projectId}"`);
+              throw new Error(
+                `Media asset "${data.mediaAssetId}" not found for project "${data.projectId}"`,
+              );
             }
 
             const storage = options.storageService ?? defaultStorageService;
             const inputFilePath = storage.resolvePath(asset.storage_key);
             const exists = await storage.fileExists(inputFilePath);
             if (!exists) {
-              throw new Error(`Media file not found at storage path for asset "${data.mediaAssetId}"`);
+              throw new Error(
+                `Media file not found at storage path for asset "${data.mediaAssetId}"`,
+              );
             }
 
             // Derive duration from trusted database column or fallback to probing
-            let durationSeconds = asset.duration_seconds ? parseFloat(asset.duration_seconds) : null;
-            if (durationSeconds === null || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+            let durationSeconds = asset.duration_seconds
+              ? parseFloat(asset.duration_seconds)
+              : null;
+            if (
+              durationSeconds === null ||
+              !Number.isFinite(durationSeconds) ||
+              durationSeconds <= 0
+            ) {
               try {
                 const ffprobe = options.ffprobeService ?? defaultFFprobeService;
                 const probeRes = await ffprobe.probe(inputFilePath);
@@ -476,16 +537,24 @@ export async function processJob(
             }
 
             const requestedOffset =
-              data.parameters && typeof data.parameters['offset_seconds'] === 'number'
-                ? (data.parameters['offset_seconds'] as number)
+              data.parameters &&
+              typeof data.parameters["offset_seconds"] === "number"
+                ? (data.parameters["offset_seconds"] as number)
                 : undefined;
-            const seekSeconds = calculateThumbnailTimestamp(durationSeconds, requestedOffset);
+            const seekSeconds = calculateThumbnailTimestamp(
+              durationSeconds,
+              requestedOffset,
+            );
 
-            const tempThumbnailPath = storage.createTempFilePath('thumb');
+            const tempThumbnailPath = storage.createTempFilePath("thumb");
             const ffmpeg = options.ffmpegService ?? defaultFFmpegService;
-            const thumbResult = await ffmpeg.extractThumbnail(inputFilePath, tempThumbnailPath, seekSeconds);
+            const thumbResult = await ffmpeg.extractThumbnail(
+              inputFilePath,
+              tempThumbnailPath,
+              seekSeconds,
+            );
 
-            const logicalKey = 'thumbnail_default';
+            const logicalKey = "thumbnail_default";
             const outputId = uuidv7();
             const thumbnailStorageKey = `media/${data.projectId}/${data.mediaAssetId}/thumbnails/${logicalKey}_${outputId}.jpg`;
 
@@ -496,12 +565,12 @@ export async function processJob(
             const client = await db.connect();
             let commitCommitted = false;
             try {
-              await client.query('BEGIN');
+              await client.query("BEGIN");
 
               // 1. Serialize version allocation and prevent concurrent conflicting inserts for this media asset
               await client.query(
                 `SELECT id FROM media_assets WHERE id = $1 FOR UPDATE;`,
-                [data.mediaAssetId]
+                [data.mediaAssetId],
               );
 
               // 2. Validate lease ownership and lock the processing job row at transaction start
@@ -509,12 +578,12 @@ export async function processJob(
                 `SELECT id FROM processing_jobs
                  WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
                  FOR UPDATE;`,
-                [data.jobId, leaseToken]
+                [data.jobId, leaseToken],
               );
 
               if (!lockJobRes.rowCount || lockJobRes.rowCount === 0) {
                 throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion transaction could begin`
+                  `Worker lease expired or was revoked for job "${data.jobId}" before completion transaction could begin`,
                 );
               }
 
@@ -523,16 +592,19 @@ export async function processJob(
                 `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
                  FROM media_outputs
                  WHERE media_asset_id = $1 AND logical_key = $2;`,
-                [data.mediaAssetId, logicalKey]
+                [data.mediaAssetId, logicalKey],
               );
-              const nextVersion = parseInt(versionRes.rows[0]?.next_version ?? '1', 10);
+              const nextVersion = parseInt(
+                versionRes.rows[0]?.next_version ?? "1",
+                10,
+              );
 
               // 4. Demote existing current thumbnail outputs for this logical key
               await client.query(
                 `UPDATE media_outputs
                  SET is_current = false
                  WHERE media_asset_id = $1 AND logical_key = $2 AND is_current = true;`,
-                [data.mediaAssetId, logicalKey]
+                [data.mediaAssetId, logicalKey],
               );
 
               // 5. Insert new current thumbnail output
@@ -559,9 +631,9 @@ export async function processJob(
                   thumbResult.height,
                   JSON.stringify({
                     offset_seconds: thumbResult.timestamp,
-                    format: 'jpeg',
+                    format: "jpeg",
                   }),
-                ]
+                ],
               );
 
               // 6. Update media_assets metadata with thumbnail pointer
@@ -570,7 +642,7 @@ export async function processJob(
                  SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('thumbnail_output_id', $2::text),
                      updated_at = NOW()
                  WHERE id = $1 AND project_id = $3;`,
-                [data.mediaAssetId, outputId, data.projectId]
+                [data.mediaAssetId, outputId, data.projectId],
               );
 
               // Optional test hook before final state transition
@@ -588,12 +660,15 @@ export async function processJob(
                      completed_at = clock_timestamp()
                  WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
                  RETURNING id;`,
-                [data.jobId, leaseToken]
+                [data.jobId, leaseToken],
               );
 
-              if (!completeJobResult.rowCount || completeJobResult.rowCount === 0) {
+              if (
+                !completeJobResult.rowCount ||
+                completeJobResult.rowCount === 0
+              ) {
                 throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion could be committed`
+                  `Worker lease expired or was revoked for job "${data.jobId}" before completion could be committed`,
                 );
               }
 
@@ -603,13 +678,13 @@ export async function processJob(
                  SET status = 'completed',
                      completed_at = clock_timestamp()
                  WHERE job_id = $1 AND attempt_number = $2 AND fencing_token = $3;`,
-                [data.jobId, claimedJob.current_attempt_number, leaseToken]
+                [data.jobId, claimedJob.current_attempt_number, leaseToken],
               );
 
-              await client.query('COMMIT');
+              await client.query("COMMIT");
               commitCommitted = true;
             } catch (txErr) {
-              await client.query('ROLLBACK').catch(() => {});
+              await client.query("ROLLBACK").catch(() => {});
               // If transaction failed or rolled back, clean up newly committed thumbnail file
               if (!commitCommitted) {
                 await storage.unlinkFile(thumbnailStorageKey).catch(() => {});
@@ -620,10 +695,11 @@ export async function processJob(
               // Ensure any leftover temp file is cleaned up
               await storage.unlinkFile(tempThumbnailPath).catch(() => {});
             }
-          } else if (data.operation === 'transcode') {
+          } else if (data.operation === "transcode") {
             // Real FFmpeg video transcoding
             const rawParams = data.parameters;
-            const params = typeof rawParams === 'string' ? JSON.parse(rawParams) : rawParams;
+            const params =
+              typeof rawParams === "string" ? JSON.parse(rawParams) : rawParams;
             const profile = params?.profile as TranscodingProfileName;
             const targetWidth = Number(params?.targetWidth);
             const targetHeight = Number(params?.targetHeight);
@@ -631,7 +707,7 @@ export async function processJob(
 
             if (!profile || !targetWidth || !targetHeight || !bitrateKbps) {
               throw new Error(
-                `Invalid transcode parameters for job "${data.jobId}": missing profile, targetWidth, targetHeight, or bitrateKbps`
+                `Invalid transcode parameters for job "${data.jobId}": missing profile, targetWidth, targetHeight, or bitrateKbps`,
               );
             }
 
@@ -646,25 +722,31 @@ export async function processJob(
               `SELECT id, project_id, storage_key, status, audio_codec, metadata
                FROM media_assets
                WHERE id = $1 AND project_id = $2;`,
-              [data.mediaAssetId, data.projectId]
+              [data.mediaAssetId, data.projectId],
             );
 
             const asset = assetRes.rows[0];
             if (!asset) {
-              throw new Error(`Media asset "${data.mediaAssetId}" not found for project "${data.projectId}"`);
+              throw new Error(
+                `Media asset "${data.mediaAssetId}" not found for project "${data.projectId}"`,
+              );
             }
 
             const storage = options.storageService ?? defaultStorageService;
             const inputFilePath = storage.resolvePath(asset.storage_key);
             const exists = await storage.fileExists(inputFilePath);
             if (!exists) {
-              throw new Error(`Media file not found at storage path for asset "${data.mediaAssetId}"`);
+              throw new Error(
+                `Media file not found at storage path for asset "${data.mediaAssetId}"`,
+              );
             }
 
             const logicalKey = `rendition_${profile}`;
             const outputId = uuidv7();
             const renditionStorageKey = `media/${data.projectId}/${data.mediaAssetId}/renditions/${logicalKey}_${outputId}.mp4`;
-            const tempRenditionPath = storage.createTempFilePath(`transcode_${profile}`);
+            const tempRenditionPath = storage.createTempFilePath(
+              `transcode_${profile}`,
+            );
 
             let client: PoolClient | undefined;
             let published = false;
@@ -673,10 +755,14 @@ export async function processJob(
             let transactionOpen = false;
             const assertOwnership = () => {
               lease?.assertOwned();
-              if (options.signal?.aborted) throw new RetryProcessingError('Worker cancelled before rendition completion');
+              if (options.signal?.aborted)
+                throw new RetryProcessingError(
+                  "Worker cancelled before rendition completion",
+                );
             };
             try {
-              const transcoding = options.transcodingService ?? defaultTranscodingService;
+              const transcoding =
+                options.transcodingService ?? defaultTranscodingService;
               const transcodeResult = await transcoding.transcodeVideo({
                 inputFilePath,
                 outputFilePath: tempRenditionPath,
@@ -703,12 +789,12 @@ export async function processJob(
               client = await db.connect();
               assertOwnership();
               transactionOpen = true;
-              await client.query('BEGIN');
+              await client.query("BEGIN");
 
               // 1. Serialize version allocation and prevent concurrent conflicting inserts for this media asset
               await client.query(
                 `SELECT id FROM media_assets WHERE id = $1 FOR UPDATE;`,
-                [data.mediaAssetId]
+                [data.mediaAssetId],
               );
 
               // 2. Validate lease ownership and lock the processing job row at transaction start
@@ -716,12 +802,12 @@ export async function processJob(
                 `SELECT id FROM processing_jobs
                  WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
                  FOR UPDATE;`,
-                [data.jobId, leaseToken]
+                [data.jobId, leaseToken],
               );
 
               if (!lockJobRes.rowCount || lockJobRes.rowCount === 0) {
                 throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion transaction could begin`
+                  `Worker lease expired or was revoked for job "${data.jobId}" before completion transaction could begin`,
                 );
               }
 
@@ -730,16 +816,19 @@ export async function processJob(
                 `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
                  FROM media_outputs
                  WHERE media_asset_id = $1 AND logical_key = $2;`,
-                [data.mediaAssetId, logicalKey]
+                [data.mediaAssetId, logicalKey],
               );
-              const nextVersion = parseInt(versionRes.rows[0]?.next_version ?? '1', 10);
+              const nextVersion = parseInt(
+                versionRes.rows[0]?.next_version ?? "1",
+                10,
+              );
 
               // 4. Demote existing current rendition outputs for this logical key
               await client.query(
                 `UPDATE media_outputs
                  SET is_current = false
                  WHERE media_asset_id = $1 AND logical_key = $2 AND is_current = true;`,
-                [data.mediaAssetId, logicalKey]
+                [data.mediaAssetId, logicalKey],
               );
 
               // 5. Insert new current rendition output
@@ -770,7 +859,7 @@ export async function processJob(
                     duration_seconds: transcodeResult.durationSeconds,
                     bitrate_kbps: bitrateKbps,
                   }),
-                ]
+                ],
               );
 
               // 6. Optional test hook before final state transition
@@ -789,12 +878,15 @@ export async function processJob(
                      completed_at = clock_timestamp()
                  WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
                  RETURNING id;`,
-                [data.jobId, leaseToken]
+                [data.jobId, leaseToken],
               );
 
-              if (!completeJobResult.rowCount || completeJobResult.rowCount === 0) {
+              if (
+                !completeJobResult.rowCount ||
+                completeJobResult.rowCount === 0
+              ) {
                 throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion could be committed`
+                  `Worker lease expired or was revoked for job "${data.jobId}" before completion could be committed`,
                 );
               }
 
@@ -804,19 +896,19 @@ export async function processJob(
                  SET status = 'completed',
                      completed_at = clock_timestamp()
                  WHERE job_id = $1 AND attempt_number = $2 AND fencing_token = $3;`,
-                [data.jobId, claimedJob.current_attempt_number, leaseToken]
+                [data.jobId, claimedJob.current_attempt_number, leaseToken],
               );
 
               assertOwnership();
               // A lost COMMIT acknowledgement is not proof of rollback.
               commitAttempted = true;
-              await client.query('COMMIT');
+              await client.query("COMMIT");
               commitConfirmed = true;
               transactionOpen = false;
             } catch (txErr) {
               if (client && transactionOpen) {
                 try {
-                  await client.query('ROLLBACK');
+                  await client.query("ROLLBACK");
                   transactionOpen = false;
                 } catch {
                   // Destroy a connection whose transaction state is unknown.
@@ -827,44 +919,57 @@ export async function processJob(
                 await storage.unlinkFile(renditionStorageKey).catch(() => {});
               }
               if (commitAttempted && !commitConfirmed) {
-                const uncertain = new RetryProcessingError('Rendition commit outcome unknown; retry delivery');
+                const uncertain = new RetryProcessingError(
+                  "Rendition commit outcome unknown; retry delivery",
+                );
                 uncertain.cause = txErr;
                 throw uncertain;
               }
               throw txErr;
             } finally {
-              try { client?.release(transactionOpen); }
-              finally { await storage.unlinkFile(tempRenditionPath).catch(() => {}); }
+              try {
+                client?.release(transactionOpen);
+              } finally {
+                await storage.unlinkFile(tempRenditionPath).catch(() => {});
+              }
             }
           } else {
             // Unhandled processing operation
-            throw new Error(`Unhandled processing operation: "${data.operation}"`);
+            throw new Error(
+              `Unhandled processing operation: "${data.operation}"`,
+            );
           }
         } catch (procErr: any) {
           // Ownership uncertainty is redelivered; it must not mutate another owner's state.
           if (lease?.signal.aborted) throw lease.signal.reason;
           if (procErr instanceof RetryProcessingError) throw procErr;
           // Guarded failure update: only update job and attempt if worker still holds an active, unexpired lease
-          const failQuery = claimedJob.current_attempt_number >= 3
-            ? `UPDATE processing_jobs
+          const failQuery =
+            claimedJob.current_attempt_number >= 3
+              ? `UPDATE processing_jobs
                SET status = 'failed',
                    lease_token = NULL,
                    lease_expires_at = NULL,
                    locked_by = NULL,
                    completed_at = clock_timestamp()
                WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp();`
-            : `UPDATE processing_jobs
+              : `UPDATE processing_jobs
                SET status = 'queued',
                    lease_token = NULL,
                    lease_expires_at = NULL,
                    locked_by = NULL
                WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp();`;
 
-          const failResult = await db.query(failQuery, [data.jobId, leaseToken]);
+          const failResult = await db.query(failQuery, [
+            data.jobId,
+            leaseToken,
+          ]);
 
           // Only update job_attempts if this worker still owned the valid lease in processing_jobs
           if (failResult.rowCount && failResult.rowCount > 0) {
-            const errorCode = (procErr as any)?.code ? String((procErr as any).code).slice(0, 100) : 'PROCESSING_ERROR';
+            const errorCode = (procErr as any)?.code
+              ? String((procErr as any).code).slice(0, 100)
+              : "PROCESSING_ERROR";
             await db.query(
               `UPDATE job_attempts
                SET status = 'failed',
@@ -872,7 +977,13 @@ export async function processJob(
                    error_code = $4,
                    error_message = $5
                WHERE job_id = $1 AND attempt_number = $2 AND fencing_token = $3;`,
-              [data.jobId, claimedJob.current_attempt_number, leaseToken, errorCode, procErr?.message]
+              [
+                data.jobId,
+                claimedJob.current_attempt_number,
+                leaseToken,
+                errorCode,
+                procErr?.message,
+              ],
             );
           }
 
@@ -890,7 +1001,7 @@ export async function processJob(
         jobId: data.jobId,
         mediaAssetId: data.mediaAssetId,
         operation: data.operation,
-        status: 'completed',
+        status: "completed",
         durationMs,
       };
 
