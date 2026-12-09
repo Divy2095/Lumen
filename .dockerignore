@@ -1,4 +1,5 @@
 .git
+.development
 .env
 .env.*
 node_modules

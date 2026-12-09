@@ -45,6 +45,10 @@ For every task:
 
 Do not silently expand task scope.
 
+Keep internal phase plans, review reports, and temporary verification records
+under the ignored `.development/` directory. Keep permanent API contracts and
+technical documentation in `docs/`. Do not add new tracked `PHASE-*.md` files.
+
 Do not overwrite existing files without inspecting them.
 
 Do not commit, push, delete files, install packages, or run destructive

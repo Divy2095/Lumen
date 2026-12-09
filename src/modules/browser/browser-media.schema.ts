@@ -1,3 +1,5 @@
+import { ORDERED_PROFILE_NAMES } from "../media/transcoding-profiles.js";
+
 const text = { type: "string" };
 const number = { type: "number" };
 const nullableNumber = { type: ["number", "null"] };
@@ -15,6 +17,18 @@ const base = {
   created_at: text,
 };
 const jobStates = ["queued", "processing", "completed", "failed", "cancelled"];
+const profileName = { type: "string", enum: ORDERED_PROFILE_NAMES };
+const renditionOutputProperties = {
+  url: text,
+  mime_type: { type: "string", enum: ["video/mp4"] },
+  width: nullableNumber,
+  height: nullableNumber,
+  file_size_bytes: { type: "integer", minimum: 1 },
+  version: { type: "integer", minimum: 1 },
+  duration_seconds: nullableNumber,
+  video_codec: nullableText,
+  audio_codec: nullableText,
+};
 
 export const browserErrorResponses = {
   "4xx": {
@@ -57,6 +71,7 @@ export const browserStatusResponse = {
     "technical",
     "thumbnail",
     "processing",
+    "transcoding",
   ],
   properties: {
     ...base,
@@ -107,6 +122,75 @@ export const browserStatusResponse = {
         },
       },
     },
+    transcoding: {
+      type: "object",
+      additionalProperties: false,
+      required: ["mode", "requested_profiles", "resolution", "profiles"],
+      properties: {
+        mode: {
+          type: ["string", "null"],
+          enum: ["automatic", "client_selected", "disabled", null],
+        },
+        requested_profiles: { type: "array", items: profileName },
+        resolution: {
+          type: "string",
+          enum: [
+            "not_requested",
+            "awaiting_upload",
+            "awaiting_metadata",
+            "resolved",
+            "blocked",
+            "unavailable",
+          ],
+        },
+        profiles: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: [
+              "profile",
+              "outcome",
+              "job_status",
+              "skip_reason",
+              "current_output",
+            ],
+            properties: {
+              profile: profileName,
+              outcome: {
+                type: "string",
+                enum: [
+                  "pending",
+                  "skipped",
+                  "blocked",
+                  "queued",
+                  "processing",
+                  "failed",
+                  "cancelled",
+                  "ready",
+                  "unavailable",
+                ],
+              },
+              job_status: { type: ["string", "null"], enum: [...jobStates, null] },
+              skip_reason: {
+                type: ["string", "null"],
+                enum: [
+                  "SOURCE_ALREADY_WITHIN_PROFILE",
+                  "SOURCE_RESOLUTION_TOO_LOW",
+                  null,
+                ],
+              },
+              current_output: {
+                type: ["object", "null"],
+                additionalProperties: false,
+                required: Object.keys(renditionOutputProperties),
+                properties: renditionOutputProperties,
+              },
+            },
+          },
+        },
+      },
+    },
   },
 };
 
@@ -121,4 +205,10 @@ export const browserAssetParams = {
         "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
     },
   },
+};
+
+export const browserRenditionParams = {
+  ...browserAssetParams,
+  required: ["id", "profile"],
+  properties: { ...browserAssetParams.properties, profile: profileName },
 };

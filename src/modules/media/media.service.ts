@@ -771,11 +771,13 @@ export class MediaService {
       FROM processing_jobs pj
       LEFT JOIN media_outputs mo ON mo.media_asset_id = pj.media_asset_id
                                  AND mo.logical_key = $2
+                                 AND mo.output_type = 'rendition'
                                  AND mo.is_current = true
       WHERE pj.media_asset_id = $1
+        AND pj.project_id = $4
         AND pj.operation = 'transcode'
         AND pj.parameters->>'profile' = $3
-      ORDER BY pj.created_at DESC
+      ORDER BY pj.created_at DESC, pj.id DESC
       LIMIT 1;
     `;
 
@@ -787,7 +789,7 @@ export class MediaService {
       height: number | null;
       version: number | null;
       job_status: string;
-    }>(outputQuery, [assetId, logicalKey, profile]);
+    }>(outputQuery, [assetId, logicalKey, profile, projectId]);
 
     const row = result.rows[0];
     if (!row) {

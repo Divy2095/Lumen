@@ -6,6 +6,7 @@ dist/
 coverage/
 *.log
 .lumen-dev/
+/.development/
 .DS_Store
 skills
 AGENTS.md

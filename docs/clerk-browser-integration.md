@@ -104,9 +104,9 @@ Responses use `Cache-Control: no-store`. Account IDs, Clerk subjects, and API ke
 are not returned. Accounts have no suspension/status column; this endpoint checks
 project activity, not an invented account status. No database migration is included.
 
-## Browser media contracts (Phase 8C-B)
+## Browser media contracts
 
-All three endpoints require `Authorization: Bearer <Clerk JWT>` and resolve the
+All browser media endpoints require `Authorization: Bearer <Clerk JWT>` and resolve the
 single active project again on each request. They share the project endpoint's
 401/403/409/503 errors. Responses are `Cache-Control: no-store`; unexpected
 database/storage failures produce sanitized 500 responses.
@@ -114,12 +114,13 @@ database/storage failures produce sanitized 500 responses.
 | Endpoint | Contract |
 | --- | --- |
 | `POST /v1/browser/media` | JSON: required `original_filename` (1–255 chars), `mime_type: "video/mp4"`, `file_size_bytes` (1–104857600); optional existing `transcoding` config. Returns 201 with `id`, `status`, filename/MIME/byte counts, `created_at`, `upload_token`, `upload_url`, `upload_expires_at`. No project/account IDs or API keys. |
-| `GET /v1/browser/media/:id` | UUID required; 200 with `id`, upload-lifecycle `status`, filename/MIME/byte counts, timestamps, `technical`, `thumbnail`, and `processing`. Nonexistent/cross-project asset: 404. |
+| `GET /v1/browser/media/:id` | UUID required; 200 with `id`, upload-lifecycle `status`, filename/MIME/byte counts, timestamps, `technical`, `thumbnail`, `processing`, and `transcoding`. Nonexistent/cross-project asset: 404. |
 | `GET /v1/browser/media/:id/thumbnail` | UUID required; current project-owned JPEG bytes with `Content-Type: image/jpeg` and `Content-Length`. Missing/unfinished/cross-project thumbnail: 404. No public or permanent URL. |
+| `GET /v1/browser/media/:id/renditions/:profile` | UUID and supported profile required; 200 with the complete current project-owned MP4 or a sanitized error described below. |
 
 Registration rejects account/project selection fields in the body or query
 (`account_id`, `project_id`, and camel-case equivalents) before validation can
-strip them. Status/thumbnail query IDs never affect authorization. Invalid MIME,
+strip them. Query IDs on read routes never affect authorization. Invalid MIME,
 size, or transcoding configuration returns 400; no registration is inserted.
 Filenames are stripped of directory components as in the existing API.
 
@@ -136,15 +137,42 @@ Status DTO example (technical fields are nullable before extraction):
   "created_at": "2026-01-01T00:00:00.000Z",
   "updated_at": "2026-01-01T00:00:01.000Z",
   "technical": {
-    "duration_seconds": 2.5, "width": 640, "height": 360,
+    "duration_seconds": 2.5, "width": 1280, "height": 720,
     "video_codec": "h264", "audio_codec": null,
     "bitrate": 500000, "frame_rate": 30
   },
   "thumbnail": { "status": "processing" },
   "processing": [
     { "operation": "extract_metadata", "status": "completed" },
-    { "operation": "generate_thumbnail", "status": "processing" }
-  ]
+    { "operation": "generate_thumbnail", "status": "processing" },
+    { "operation": "transcode", "status": "completed" },
+    { "operation": "transcode", "status": "failed" }
+  ],
+  "transcoding": {
+    "mode": "client_selected",
+    "requested_profiles": ["360p", "480p", "720p"],
+    "resolution": "resolved",
+    "profiles": [
+      {
+        "profile": "360p", "outcome": "ready", "job_status": "completed",
+        "skip_reason": null,
+        "current_output": {
+          "url": "/v1/browser/media/01900000-0000-7000-8000-000000000001/renditions/360p",
+          "mime_type": "video/mp4", "width": 640, "height": 360,
+          "file_size_bytes": 8192, "version": 1, "duration_seconds": 2.5,
+          "video_codec": "h264", "audio_codec": null
+        }
+      },
+      {
+        "profile": "480p", "outcome": "failed", "job_status": "failed",
+        "skip_reason": null, "current_output": null
+      },
+      {
+        "profile": "720p", "outcome": "skipped", "job_status": null,
+        "skip_reason": "SOURCE_ALREADY_WITHIN_PROFILE", "current_output": null
+      }
+    ]
+  }
 }
 ```
 
@@ -153,14 +181,75 @@ finished. `processing` lists operation/state only: operations are
 `extract_metadata`, `generate_thumbnail`, `transcode`; states are `queued`,
 `processing`, `completed`, `failed`, `cancelled`. No percentages, internal job
 payloads, job IDs, raw ffprobe JSON, storage paths/keys, or account IDs are exposed.
-Multiple transcode jobs may have the same operation; playback/profile details
-are outside this batch. Before jobs exist, `processing` is empty.
+Multiple transcode jobs may have the same operation. Before jobs exist,
+`processing` is empty. Use `transcoding.profiles` for per-profile outcomes.
 
 `thumbnail.status` is `ready` when a current output exists, otherwise the latest
 thumbnail job state (except completed-without-output yields `not_found`).
 When ready, its `url` is `/v1/browser/media/:id/thumbnail` and still requires
 Clerk authorization. Status describes recorded output; delivery can return 404
 if that file is missing. File containment and symlink checks remain enforced.
+
+### Transcoding status
+
+The status reads the asset, resolution decisions, jobs, and current outputs in
+one database statement. `mode` is `automatic`, `client_selected`, or `disabled`
+(`null` if the stored config is invalid). Automatic mode lists the four candidate
+profiles, including for legacy assets without stored configuration. Client
+selection preserves the requested order. Disabled transcoding and explicit
+empty selection both have no requested profiles.
+
+| `resolution` | Meaning |
+| --- | --- |
+| `not_requested` | Transcoding is disabled or the explicit selection is empty. |
+| `awaiting_upload` | The source has not finished uploading. |
+| `awaiting_metadata` | Metadata extraction is queued or processing. |
+| `resolved` | Metadata completed and every requested profile has a recorded eligibility or skip decision. All skipped is a valid result. |
+| `blocked` | Ingestion is no longer active or metadata extraction failed or was cancelled. |
+| `unavailable` | Stored configuration or resolution information is absent or incomplete. Where available, individual outcomes are still shown. |
+
+`profiles` has one entry per requested profile. `outcome` is `pending`,
+`skipped`, `blocked`, `queued`, `processing`, `failed`, `cancelled`, `ready`, or
+`unavailable`. A completed job without a current output, or a resolved eligible
+profile without a job, is `unavailable`. The nullable `skip_reason` is a recorded
+code (`SOURCE_ALREADY_WITHIN_PROFILE` or `SOURCE_RESOLUTION_TOO_LOW`), never an
+inferred reason or a raw worker message.
+Clients should treat `unavailable` as settled for that profile in the current
+polling run, rather than wait for an output or job that has no record.
+
+`job_status` is the latest job's state or `null`. Jobs are ordered by creation
+timestamp and then ID. `current_output` is separate: it may be present even
+when a newer job is queued, running, or failed, in which case the profile is `ready`.
+Profiles can succeed, fail, or be skipped independently. `current_output`
+describes the recorded current version; dimensions, duration, and codecs are
+nullable when absent. It does not include configured bitrate or imply the file
+is still readable. Status polling does not inspect the filesystem.
+
+### Rendition delivery
+
+Fetch the returned relative URL against the API origin with a current Clerk JWT.
+An upload token or project API key does not authorize this route. It uses the
+operator-linked project, never a project or account supplied by the client.
+Successful responses are full `200` MP4 bodies with `Content-Type: video/mp4`,
+`Content-Length`, and `Cache-Control: no-store`. There is no `206`, Range
+advertising, or adaptive streaming.
+
+| Status | Error | Meaning |
+| --- | --- | --- |
+| 400 | `validation_error` | Malformed UUID or unsupported profile. |
+| 404 | `asset_not_found` | The asset does not exist or belongs to another project; the responses are identical. |
+| 404 | `rendition_not_found` | No deliverable current output: for example, it was skipped, cancelled, never scheduled, is missing from disk, is not a regular file, or its size does not match the record. |
+| 409 | `rendition_processing` | The latest job is queued or running and there is no current output. |
+| 409 | `rendition_failed` | The latest job failed and there is no current output. |
+| 500 | `internal_error` | Unexpected database or filesystem failure, including a stored key rejected by containment checks. |
+
+Delivery resolves a stored key under the canonical service-controlled root,
+rejects symlinks during path resolution, and checks the opened handle for a
+regular, nonempty file of the recorded size before streaming. No-follow opening
+is used when available; Windows does not provide the POSIX flag. The root and
+its ancestors must remain under service/operator control. These checks are not
+race-free against a hostile local writer replacing path components. If a stream
+fails after headers have been sent, the connection can end without a JSON error.
 
 ### Browser sequence
 
@@ -269,16 +358,17 @@ its unique index, and identity lookup queries should use the same collation.
 Alternatively, store a case-sensitive hash of the subject. Do not change this
 schema without separate approval.
 
-## Phase 8D handoff and limits
+## Playground and deployment limits
 
-Frontend integration is not implemented. Phase 8C-B has deterministic,
-database-free coverage and a guarded integration test prepared for a separately
-authorized disposable run; do not treat prepared tests as a live verification.
+The playground's existing upload flow still requests metadata and thumbnails
+with transcoding disabled. Browser rendition controls and playback are not
+implemented in the playground. Database-free tests exercise the API contract;
+database-backed runs require separate approval and disposable infrastructure.
 The API, outbox publisher, and worker must use the same database/Redis and
 service-controlled storage root. No new services are required.
 
 Operators must link the exact Clerk subject to an existing account with exactly
 one active project. Multiple active projects fail closed; accounts have no
 independent suspension flag. Database collation must be checked as described
-above. There is no browser playback/rendition route, retry API, rate-limit/quota
-system, or new progress telemetry in this batch.
+above. There is no browser job retry API, rate-limit/quota system, or new progress
+telemetry in this batch.

@@ -51,7 +51,8 @@ async function fixture(status = "completed", missingFile = false) {
         return {
           rows: values?.[0] === id && values?.[1] === project ? [{ id }] : [],
         };
-      if (sql.includes("LEFT JOIN media_outputs"))
+      if (sql.includes("LEFT JOIN media_outputs")) {
+        assert.deepEqual(values, [id, "rendition_360p", "360p", project]);
         return {
           rows: [
             {
@@ -67,6 +68,7 @@ async function fixture(status = "completed", missingFile = false) {
             },
           ],
         };
+      }
       throw new Error("Unexpected database query in HTTP regression");
     },
   };
