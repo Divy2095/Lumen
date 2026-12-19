@@ -3,6 +3,7 @@ import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { copyFile, mkdir } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { Queue, QueueEvents } from "bullmq";
 import { TestPool as Pool } from "../test/db-guard.js";
 import { uuidv7 } from "uuidv7";
@@ -21,7 +22,7 @@ import {
   type LumenJobResult,
   type ProcessingJobResult,
 } from "./queue.js";
-import { OutboxPublisher } from "./outbox-publisher.js";
+import { createOutboxProducer, OutboxPublisher } from "./outbox-publisher.js";
 import { createMediaWorker, type WorkerLogger } from "./worker.js";
 import { processJob } from "./processor.js";
 import { RetryProcessingError } from "./job-lease.js";
@@ -46,8 +47,8 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
       database: process.env.PGDATABASE ?? "lumen_test",
     });
     await assertTestDatabase(pool);
+    await defaultStorageService.init();
     mediaService = new MediaService(pool);
-    await pool.query("DELETE FROM outbox_events;");
 
     // Fast probe to determine Redis availability
     const probeClient = createRedisConnection({
@@ -449,8 +450,7 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
         logger: silentLogger,
       });
 
-      const publishedCount = await publisher.pollOnce();
-      assert.strictEqual(publishedCount, 0);
+      await assert.rejects(publisher.pollOnce(), /Redis enqueue failed/);
 
       const checkRes = await pool.query<{
         published_at: Date | null;
@@ -465,7 +465,7 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
       assert.strictEqual(checkRes.rows[0]?.locked_by, null); // lock released for retry
       assert.match(
         checkRes.rows[0]?.last_error ?? "",
-        /Redis connection timed out/,
+        /Redis enqueue failed/,
       );
     } finally {
       await pool
@@ -501,11 +501,13 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
         ],
       );
 
-      const publisher = new OutboxPublisher(pool, testQueue, {
-        logger: silentLogger,
-      });
-
-      await publisher.pollOnce();
+      const publisher = new OutboxPublisher({
+        query: ((sql: string, parameters: unknown[]) => {
+          if (sql.includes("SET published_at")) throw new Error("Lost acknowledgement before write");
+          return pool.query(sql, parameters);
+        }) as Pool["query"],
+      }, testQueue, { logger: silentLogger, leaseDurationMs: 500 });
+      await assert.rejects(publisher.pollOnce(), /Lost acknowledgement/);
 
       // Verify BullMQ job has deterministic custom jobId
       const expectedJobId = `outbox-${eventId}`;
@@ -513,19 +515,20 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
       assert.ok(job);
       assert.strictEqual(job.id, expectedJobId);
 
-      // Simulate event retried: reset published_at
-      await pool.query(
-        `UPDATE outbox_events SET published_at = NULL WHERE id = $1;`,
-        [eventId],
-      );
-
-      // Poll again
-      await publisher.pollOnce();
+      const replacement = new OutboxPublisher(pool, testQueue, { logger: silentLogger });
+      const deadline = Date.now() + 5_000;
+      let republished = 0;
+      while (republished === 0 && Date.now() < deadline) {
+        republished = await replacement.pollOnce();
+        if (republished === 0) await delay(25);
+      }
+      assert.equal(republished, 1);
 
       // Should still resolve to the same job without creating duplicate logical queue entry
       const recheckedJob = await testQueue.getJob(expectedJobId);
       assert.ok(recheckedJob);
       assert.strictEqual(recheckedJob.id, expectedJobId);
+      assert.equal((await testQueue.getWaiting()).filter(({ id }) => id === expectedJobId).length, 1);
     } finally {
       await pool
         .query(`DELETE FROM outbox_events WHERE id = $1;`, [eventId])
@@ -589,8 +592,10 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
         published_at: Date | null;
         locked_by: string | null;
         last_error: string | null;
+        deferred: boolean;
       }>(
-        `SELECT published_at, locked_by, last_error FROM outbox_events WHERE id = $1;`,
+        `SELECT published_at, locked_by, last_error, available_at > NOW() AS deferred
+         FROM outbox_events WHERE id = $1;`,
         [corruptedEventId],
       );
 
@@ -598,13 +603,120 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
       assert.strictEqual(checkRes.rows[0]?.locked_by, null);
       assert.match(
         checkRes.rows[0]?.last_error ?? "",
-        /missing required fields/,
+        /Invalid outbox event payload/,
       );
+      assert.equal(checkRes.rows[0]?.deferred, true);
+      assert.equal(await publisher.pollOnce(), 0);
     } finally {
       await pool
         .query(`DELETE FROM outbox_events WHERE id = $1;`, [corruptedEventId])
         .catch(() => {});
     }
+  });
+
+  it("recovers the same publisher after PostgreSQL terminates its blocked claim", { timeout: 20_000 }, async () => {
+    assert.ok(redisAvailable);
+    const { assetId, cleanup } = await createTestProjectAndAsset();
+    const applicationName = `outbox-disconnect-${uuidv7()}`;
+    const publisherPool = createDatabasePool({
+      application_name: applicationName, max: 1, connectionTimeoutMillis: 2_000,
+    });
+    const producer = createOutboxProducer(silentLogger, testQueueName);
+    const disconnect = Promise.withResolvers<void>();
+    const fatalErrors: unknown[] = [];
+    publisherPool.on("error", (error) => fatalErrors.push(error));
+    const publisher = new OutboxPublisher(publisherPool, producer, {
+      pollIntervalMs: 50,
+      logger: {
+        ...silentLogger,
+        warn: (_fields, message) => {
+          if (message?.includes("database connection unavailable")) disconnect.resolve();
+        },
+      },
+    });
+
+    try {
+      await assertTestDatabase(publisherPool);
+      const { rows: [claimSession] } = await publisherPool.query<{ pid: number }>(
+        "SELECT pg_backend_pid() AS pid",
+      );
+      assert.ok(claimSession);
+      await mediaService.finalizeUpload(assetId, 10000);
+      const events = await pool.query<{ id: string }>(
+        "SELECT id FROM outbox_events WHERE payload->>'mediaAssetId' = $1", [assetId],
+      );
+      assert.equal(events.rowCount, 2);
+
+      const blocker = await pool.connect();
+      try {
+        await blocker.query("BEGIN");
+        await blocker.query("LOCK TABLE outbox_events IN ACCESS EXCLUSIVE MODE");
+        const { rows: [lockSession] } = await blocker.query<{ pid: number }>(
+          "SELECT pg_backend_pid() AS pid",
+        );
+        publisher.start((error) => fatalErrors.push(error));
+
+        // The guard checks the disposable identity before this statement.
+        const deadline = Date.now() + 5000;
+        let terminated = false;
+        while (!terminated && Date.now() < deadline) {
+          const { rows }: { rows: { terminated: boolean }[] } = await pool.query<{ terminated: boolean }>(
+            `SELECT pg_terminate_backend(pid) AS terminated
+             FROM pg_stat_activity
+             WHERE application_name = $1 AND pid = $3 AND datname = current_database()
+               AND usename = current_user AND $2 = ANY(pg_blocking_pids(pid))
+               AND query LIKE '%WITH claimable%'`,
+            [applicationName, lockSession!.pid, claimSession.pid],
+          );
+          assert.ok(rows.length <= 1);
+          terminated = rows[0]?.terminated === true;
+          if (!terminated) await delay(25);
+        }
+        assert.equal(terminated, true);
+        assert.equal(await Promise.race([disconnect.promise.then(() => true), delay(2000, false)]), true);
+        assert.deepEqual(fatalErrors, []);
+      } finally {
+        await blocker.query("ROLLBACK").finally(() => blocker.release());
+      }
+
+      const deadline = Date.now() + 5000;
+      let published = 0;
+      while (published !== 2 && Date.now() < deadline) {
+        const { rows: [row] } = await pool.query<{ published: number }>(
+          `SELECT count(*)::int AS published FROM outbox_events
+           WHERE payload->>'mediaAssetId' = $1 AND published_at IS NOT NULL
+             AND attempts_count = 1 AND locked_by IS NULL`, [assetId],
+        );
+        published = row!.published;
+        if (published !== 2) await delay(25);
+      }
+      assert.equal(published, 2);
+      await publisher.stop();
+      assert.deepEqual(fatalErrors, []);
+      assert.equal(await publisher.pollOnce(), 0);
+      for (const { id } of events.rows) {
+        const job = await testQueue.getJob(`outbox-${id}`);
+        assert.equal(job?.id, `outbox-${id}`);
+        assert.equal(await job?.getState(), "waiting");
+      }
+      const matches = (await testQueue.getWaiting()).filter((job) =>
+        "mediaAssetId" in job.data && job.data.mediaAssetId === assetId
+      );
+      assert.equal(matches.length, 2);
+      assert.equal(publisherPool.waitingCount, 0);
+      assert.equal(publisherPool.idleCount, 1);
+      const { rows: [replacementSession] } = await publisherPool.query<{ pid: number }>(
+        "SELECT pg_backend_pid() AS pid",
+      );
+      assert.ok(replacementSession);
+      assert.notEqual(replacementSession.pid, claimSession.pid);
+    } finally {
+      await publisher.stop();
+      await producer.close();
+      await publisherPool.end();
+      await cleanup();
+    }
+    assert.equal(publisherPool.totalCount, 0);
   });
 
   it("10. End-to-end: Finalization -> Outbox dispatch -> Worker execution with idempotency", async (t) => {

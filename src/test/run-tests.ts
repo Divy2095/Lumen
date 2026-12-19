@@ -42,6 +42,7 @@ const safe = new Set([
   "modules/media/transcoding-validation.test.ts",
   "shared/storage/local-storage.service.test.ts",
   "workers/job-lease.test.ts",
+  "workers/outbox-publisher-recovery.test.ts",
   "workers/processor-retry.test.ts",
   "workers/rendition-cleanup.test.ts",
   "workers/repository-readiness.test.ts",
