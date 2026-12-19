@@ -15,6 +15,7 @@ import type { Job } from "bullmq";
 import { LocalStorageService } from "../shared/storage/local-storage.service.js";
 import { TranscodingService } from "../modules/media/transcoding.service.js";
 import type { FFprobeService } from "../modules/media/ffprobe.service.js";
+import type { FFmpegService } from "../modules/media/ffmpeg.service.js";
 import { processJob } from "./processor.js";
 import { RetryProcessingError } from "./job-lease.js";
 import type { LumenJobPayload, LumenJobResult } from "./queue.js";
@@ -39,7 +40,7 @@ type Boundary =
   | "release"
   | "collision";
 
-async function fixture(boundary?: Boundary, rollbackFails = false) {
+async function fixture(boundary?: Boundary, rollbackFails = false, operation: "transcode" | "generate_thumbnail" = "transcode") {
   const directory = await mkdtemp(join(tmpdir(), "lumen-rendition-"));
   const storage = new LocalStorageService(directory);
   await storage.init();
@@ -57,6 +58,8 @@ async function fixture(boundary?: Boundary, rollbackFails = false) {
     releases: [] as boolean[],
     revoked: false,
     calls: 0,
+    cleanupFails: false,
+    expired: false,
   };
   const fail = (at: Boundary) => {
     if (state.boundary === at) throw new Error(`injected ${at}`);
@@ -65,15 +68,17 @@ async function fixture(boundary?: Boundary, rollbackFails = false) {
     if (typeof sql !== "string")
       return { rowCount: state.revoked ? 0 : 1, rows: [] };
     if (sql.includes("RETURNING id, project_id")) {
-      if (state.status !== "queued") return { rowCount: 0, rows: [] };
+      if (state.status !== "queued" && !(state.status === "processing" && state.expired))
+        return { rowCount: 0, rows: [] };
       state.status = "processing";
+      state.expired = false;
       return { rowCount: 1, rows: [{ id: "job", current_attempt_number: 1 }] };
     }
     if (sql.includes("SELECT id, status"))
       return { rows: [{ status: state.status, current_attempt_number: 1 }] };
     if (sql.includes("SELECT id, project_id, storage_key"))
       return {
-        rows: [{ storage_key: "source.mp4", audio_codec: null, metadata: {} }],
+        rows: [{ storage_key: "source.mp4", audio_codec: null, metadata: {}, duration_seconds: "1" }],
       };
     if (sql.includes("SET status = 'queued'") && state.status === "processing")
       state.status = "queued";
@@ -156,13 +161,25 @@ async function fixture(boundary?: Boundary, rollbackFails = false) {
       };
     },
   } as unknown as TranscodingService;
+  const ffmpeg = {
+    extractThumbnail: async (_input: string, output: string) => {
+      state.calls++;
+      await writeFile(output, "new thumbnail");
+      return { width: 640, height: 360, fileSizeBytes: 13, mimeType: "image/jpeg", timestamp: 0 };
+    },
+  } as unknown as FFmpegService;
+  const unlink = storage.unlinkFile.bind(storage);
+  storage.unlinkFile = async (key) => {
+    if (state.cleanupFails && state.publications.includes(key)) throw new Error("injected cleanup");
+    return unlink(key);
+  };
   const job = {
-    name: "transcode",
+    name: operation,
     data: {
       jobId: "job",
       projectId: "project",
       mediaAssetId: "asset",
-      operation: "transcode",
+      operation,
       parameters: {
         profile: "360p",
         targetWidth: 640,
@@ -180,11 +197,68 @@ async function fixture(boundary?: Boundary, rollbackFails = false) {
       await processJob(job, db, {
         storageService: storage,
         transcodingService: transcoding,
+        ffmpegService: ffmpeg,
         signal: cancellation.signal,
       }),
     close: async () => await rm(directory, { recursive: true, force: true }),
   };
 }
+
+for (const boundary of [undefined, "connection", "insert", "commit-ack", "commit-reject"] as const) {
+  it(`thumbnail publication handles ${boundary ?? "successful commit"} safely`, async () => {
+    const f = await fixture(boundary, false, "generate_thumbnail");
+    try {
+      if (!boundary) await f.run();
+      else if (boundary.startsWith("commit-")) await assert.rejects(f.run(), RetryProcessingError);
+      else await assert.rejects(f.run(), new RegExp(`injected ${boundary}`));
+
+      const key = f.state.publications[0]!;
+      assert.ok(key);
+      assert.equal(await f.storage.fileExists(key), !boundary || boundary.startsWith("commit-"));
+      assert.equal(await f.storage.fileExists(f.oldKey), true);
+      assert.deepEqual(await readdir(f.storage.getTempDir()), []);
+
+      if (boundary === "commit-ack") {
+        assert.equal(f.state.currentKey, key);
+        const result = await f.run();
+        assert.ok("status" in result);
+        assert.equal(result.status, "already_completed");
+        assert.equal(f.state.calls, 1);
+      }
+      if (boundary === "commit-reject") {
+        f.state.expired = true;
+        f.state.boundary = undefined;
+        const result = await f.run();
+        assert.ok("status" in result);
+        assert.equal(result.status, "completed");
+        assert.notEqual(f.state.currentKey, key);
+        assert.equal(await f.storage.fileExists(key), true);
+      }
+    } finally {
+      await f.close();
+    }
+  });
+}
+
+it("thumbnail cleanup failure preserves the original error and a retry uses its own output", async () => {
+  const f = await fixture("insert", false, "generate_thumbnail");
+  try {
+    f.state.cleanupFails = true;
+    await assert.rejects(f.run(), /injected insert/);
+    const first = f.state.publications[0]!;
+    assert.equal(await f.storage.fileExists(first), true);
+    assert.deepEqual(await readdir(f.storage.getTempDir()), []);
+    f.state.boundary = undefined;
+    const result = await f.run();
+    assert.ok("status" in result);
+    assert.equal(result.status, "completed");
+    assert.notEqual(f.state.currentKey, first);
+    assert.equal(await f.storage.fileExists(f.state.currentKey), true);
+    assert.equal(await f.storage.fileExists(first), true);
+  } finally {
+    await f.close();
+  }
+});
 
 for (const boundary of [
   "encoding",

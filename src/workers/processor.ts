@@ -548,23 +548,22 @@ export async function processJob(
 
             const tempThumbnailPath = storage.createTempFilePath("thumb");
             const ffmpeg = options.ffmpegService ?? defaultFFmpegService;
-            const thumbResult = await ffmpeg.extractThumbnail(
-              inputFilePath,
-              tempThumbnailPath,
-              seekSeconds,
-            );
-
             const logicalKey = "thumbnail_default";
             const outputId = uuidv7();
             const thumbnailStorageKey = `media/${data.projectId}/${data.mediaAssetId}/thumbnails/${logicalKey}_${outputId}.jpg`;
 
-            // Atomically place thumbnail in storage destination
-            await storage.commitFile(tempThumbnailPath, thumbnailStorageKey);
-
-            // Commit output record and complete job in an atomic transaction guarded by fencing token and unexpired lease
-            const client = await db.connect();
-            let commitCommitted = false;
+            let client: PoolClient | undefined;
+            let published = false;
+            let commitAttempted = false;
+            let transactionOpen = false;
             try {
+              const thumbResult = await ffmpeg.extractThumbnail(
+                inputFilePath, tempThumbnailPath, seekSeconds,
+              );
+              await storage.commitFile(tempThumbnailPath, thumbnailStorageKey);
+              published = true;
+              client = await db.connect();
+              transactionOpen = true;
               await client.query("BEGIN");
 
               // 1. Serialize version allocation and prevent concurrent conflicting inserts for this media asset
@@ -681,19 +680,33 @@ export async function processJob(
                 [data.jobId, claimedJob.current_attempt_number, leaseToken],
               );
 
+              commitAttempted = true;
               await client.query("COMMIT");
-              commitCommitted = true;
+              transactionOpen = false;
             } catch (txErr) {
-              await client.query("ROLLBACK").catch(() => {});
-              // If transaction failed or rolled back, clean up newly committed thumbnail file
-              if (!commitCommitted) {
+              if (client && transactionOpen) {
+                try {
+                  await client.query("ROLLBACK");
+                  transactionOpen = false;
+                } catch {
+                  // Discard clients whose transaction state could not be settled.
+                }
+              }
+              if (published && !commitAttempted) {
                 await storage.unlinkFile(thumbnailStorageKey).catch(() => {});
+              }
+              if (commitAttempted) {
+                const uncertain = new RetryProcessingError("Thumbnail commit outcome unknown; retry delivery");
+                uncertain.cause = txErr;
+                throw uncertain;
               }
               throw txErr;
             } finally {
-              client.release();
-              // Ensure any leftover temp file is cleaned up
-              await storage.unlinkFile(tempThumbnailPath).catch(() => {});
+              try {
+                client?.release(transactionOpen);
+              } finally {
+                await storage.unlinkFile(tempThumbnailPath).catch(() => {});
+              }
             }
           } else if (data.operation === "transcode") {
             // Real FFmpeg video transcoding

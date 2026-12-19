@@ -21,8 +21,17 @@ export interface Mp4InspectResult {
   bytesReceived: number;
 }
 
+const INSPECTION_BYTES = 64;
+const MAJOR_BRAND_END = 12;
+const COMPATIBLE_BRAND_START = 16;
+
+function invalidContainer(message: string): Error {
+  return Object.assign(new Error(message), { code: "ERR_INVALID_CONTAINER" });
+}
+
 export class Mp4StreamInspector extends Transform {
-  private headerBuffer: Buffer = Buffer.alloc(0);
+  private readonly headerBuffer = Buffer.alloc(INSPECTION_BYTES);
+  private headerLength = 0;
   private headerChecked = false;
   private totalBytes = 0;
   private readonly maxBytes: number;
@@ -32,85 +41,62 @@ export class Mp4StreamInspector extends Transform {
     this.maxBytes = maxBytes;
   }
 
-  override _transform(
-    chunk: Buffer,
-    _encoding: BufferEncoding,
-    callback: TransformCallback,
-  ): void {
+  override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
+    const bytesRemaining = this.maxBytes - this.totalBytes;
     this.totalBytes += chunk.length;
 
-    if (this.totalBytes > this.maxBytes) {
-      const err = new Error(
-        `Payload size exceeded limit of ${this.maxBytes} bytes`,
+    if (!this.headerChecked) {
+      this.headerLength += chunk.copy(
+        this.headerBuffer, this.headerLength, 0,
+        Math.min(chunk.length, bytesRemaining, INSPECTION_BYTES - this.headerLength),
       );
-      (err as any).code = "ERR_PAYLOAD_TOO_LARGE";
-      callback(err);
-      return;
+      const error = this.inspectHeader();
+      if (error) return callback(error);
     }
 
-    if (!this.headerChecked) {
-      this.headerBuffer = Buffer.concat([this.headerBuffer, chunk]);
-
-      // Need at least 12 bytes to inspect 4-byte box size + 4-byte 'ftyp' box type + 4-byte major_brand
-      if (this.headerBuffer.length >= 12) {
-        const boxType = this.headerBuffer.subarray(4, 8).toString("ascii");
-        const majorBrand = this.headerBuffer.subarray(8, 12).toString("ascii");
-
-        if (boxType !== "ftyp") {
-          const err = new Error(
-            "Invalid media container: missing required MP4 ftyp box",
-          );
-          (err as any).code = "ERR_INVALID_CONTAINER";
-          callback(err);
-          return;
-        }
-
-        if (!RECOGNIZED_MP4_BRANDS.has(majorBrand)) {
-          // Check compatible brands if available (from byte 16 onwards)
-          let compatibleBrandFound = false;
-          if (this.headerBuffer.length >= 16) {
-            const boxSize = this.headerBuffer.readUInt32BE(0);
-            const maxHeaderSearch = Math.min(
-              boxSize,
-              Math.min(this.headerBuffer.length, 64),
-            );
-            for (let offset = 16; offset + 4 <= maxHeaderSearch; offset += 4) {
-              const brand = this.headerBuffer
-                .subarray(offset, offset + 4)
-                .toString("ascii");
-              if (RECOGNIZED_MP4_BRANDS.has(brand)) {
-                compatibleBrandFound = true;
-                break;
-              }
-            }
-          }
-
-          if (!compatibleBrandFound) {
-            const err = new Error(
-              `Invalid MP4 brand: "${majorBrand}" is not a recognized MP4 container brand`,
-            );
-            (err as any).code = "ERR_INVALID_CONTAINER";
-            callback(err);
-            return;
-          }
-        }
-
-        this.headerChecked = true;
-      }
+    if (this.totalBytes > this.maxBytes) {
+      return callback(Object.assign(
+        new Error(`Payload size exceeded limit of ${this.maxBytes} bytes`),
+        { code: "ERR_PAYLOAD_TOO_LARGE" },
+      ));
     }
 
     this.push(chunk);
     callback();
   }
 
+  private inspectHeader(): Error | undefined {
+    if (this.headerLength < MAJOR_BRAND_END) return;
+    if (this.headerBuffer.toString("ascii", 4, 8) !== "ftyp") {
+      return invalidContainer("Invalid media container: missing required MP4 ftyp box");
+    }
+    const majorBrand = this.headerBuffer.toString("ascii", 8, MAJOR_BRAND_END);
+    if (RECOGNIZED_MP4_BRANDS.has(majorBrand)) {
+      this.headerChecked = true;
+      return;
+    }
+
+    const searchEnd = Math.min(this.headerBuffer.readUInt32BE(0), INSPECTION_BYTES);
+    const availableEnd = Math.min(searchEnd, this.headerLength);
+    for (let offset = COMPATIBLE_BRAND_START; offset + 4 <= availableEnd; offset += 4) {
+      if (RECOGNIZED_MP4_BRANDS.has(this.headerBuffer.toString("ascii", offset, offset + 4))) {
+        this.headerChecked = true;
+        return;
+      }
+    }
+    if (this.headerLength >= searchEnd) return this.invalidBrand();
+  }
+
+  private invalidBrand(): Error {
+    const brand = this.headerBuffer.toString("ascii", 8, MAJOR_BRAND_END);
+    return invalidContainer(`Invalid MP4 brand: "${brand}" is not a recognized MP4 container brand`);
+  }
+
   override _flush(callback: TransformCallback): void {
     if (!this.headerChecked) {
-      const err = new Error(
-        "Invalid media container: file is too small to contain a valid MP4 header",
-      );
-      (err as any).code = "ERR_INVALID_CONTAINER";
-      callback(err);
-      return;
+      return callback(this.headerLength >= MAJOR_BRAND_END
+        ? this.invalidBrand()
+        : invalidContainer("Invalid media container: file is too small to contain a valid MP4 header"));
     }
     callback();
   }

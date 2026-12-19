@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { uuidv7 } from "uuidv7";
 import { generateUploadToken, hashSha256 } from "../../shared/crypto.js";
 import { getStorageConfig } from "../../config/storage.js";
@@ -12,6 +12,7 @@ import {
   type TranscodingRenditionInfo,
   type RenditionDeliveryResult,
   InvalidStateTransitionError,
+  UploadNotCommittedError,
 } from "./media.types.js";
 import {
   validateTranscodingConfig,
@@ -307,9 +308,12 @@ export class MediaService {
     assetId: string,
     uploadedBytes: number,
   ): Promise<MediaAssetPublic> {
-    const client = await this.db.connect();
-
+    let client: PoolClient | undefined;
+    let transactionOpen = false;
+    let commitAttempted = false;
     try {
+      client = await this.db.connect();
+      transactionOpen = true;
       await client.query("BEGIN");
 
       // 1. Transition media asset from 'uploading' to 'ready'
@@ -411,8 +415,6 @@ export class MediaService {
         ]);
       }
 
-      await client.query("COMMIT");
-
       const publicAsset: MediaAssetPublic = {
         id: assetRow.id,
         project_id: assetRow.project_id,
@@ -432,12 +434,24 @@ export class MediaService {
         publicAsset.transcoding_config = assetRow.transcoding_config;
       }
 
+      commitAttempted = true;
+      await client.query("COMMIT");
+      transactionOpen = false;
       return publicAsset;
     } catch (err) {
-      await client.query("ROLLBACK").catch(() => {});
+      if (client && transactionOpen) {
+        try {
+          await client.query("ROLLBACK");
+          transactionOpen = false;
+        } catch {
+          // Discard clients whose transaction state could not be settled.
+        }
+      }
+      if (!commitAttempted && !(err instanceof InvalidStateTransitionError))
+        throw new UploadNotCommittedError("Upload finalization failed before COMMIT", { cause: err });
       throw err;
     } finally {
-      client.release();
+      client?.release(transactionOpen);
     }
   }
 
@@ -471,7 +485,7 @@ export class MediaService {
   /**
    * Transitions an asset from 'uploading' to 'failed' on unrecoverable stream error.
    */
-  async markUploadFailed(assetId: string): Promise<void> {
+  async markUploadFailed(assetId: string): Promise<boolean> {
     const query = `
       UPDATE media_assets
       SET status = 'failed',
@@ -480,7 +494,8 @@ export class MediaService {
           updated_at = NOW()
       WHERE id = $1 AND status = 'uploading';
     `;
-    await this.db.query(query, [assetId]);
+    const result = await this.db.query(query, [assetId]);
+    return result.rowCount === 1;
   }
 
   /**

@@ -110,3 +110,6 @@ export class InvalidStateTransitionError extends Error {
     this.name = "InvalidStateTransitionError";
   }
 }
+
+/** The upload finalizer failed before sending COMMIT. */
+export class UploadNotCommittedError extends Error {}

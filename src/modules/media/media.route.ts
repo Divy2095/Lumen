@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import { pipeline } from "node:stream/promises";
 import { createReadStream } from "node:fs";
 import { MediaService } from "./media.service.js";
+import { UploadNotCommittedError } from "./media.types.js";
 import { Mp4StreamInspector } from "./mp4-validator.js";
 import { defaultStorageService } from "../../shared/storage/local-storage.service.js";
 import { getStorageConfig } from "../../config/storage.js";
@@ -224,6 +225,8 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
     const inspector = new Mp4StreamInspector(asset.fileSizeBytes);
 
     let fileRenamedToFinal = false;
+    let ownsTempFile = false;
+    writeStream.once("open", () => { ownsTempFile = true; });
     let uploadSucceeded = false;
     let timedOut = false;
     let durationTimer: NodeJS.Timeout | null = null;
@@ -333,7 +336,25 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
           "Exception during PostgreSQL finalization after filesystem commit",
         );
 
-        // Check if PostgreSQL actually committed the transition
+        // Reserve a terminal failure before removing the original from this upload.
+        // An ambiguous COMMIT must never authorize removal.
+        if (finalizeErr instanceof UploadNotCommittedError) {
+          try {
+            if (await mediaService.markUploadFailed(asset.id)) {
+              if (!(await defaultStorageService.unlinkFile(finalFilePath))) {
+                fastify.log.warn({ assetId: asset.id }, "Failed to remove unpublished original");
+              }
+              return reply.status(500).send({
+                error: "internal_error",
+                message: "An internal error occurred during upload finalization",
+              });
+            }
+          } catch (error) {
+            fastify.log.warn({ assetId: asset.id, err: error }, "Upload failure cleanup could not be confirmed");
+          }
+        }
+
+        // Only a positive read can confirm success. An older snapshot may miss COMMIT.
         let confirmedStatus: string | null = null;
         try {
           confirmedStatus = await mediaService.checkAssetStatus(asset.id);
@@ -354,27 +375,6 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
           return reply.status(200).send(publicAsset);
         }
 
-        if (confirmedStatus !== null && confirmedStatus !== "ready") {
-          // DB is reachable and asset did not transition to ready
-          // Clean up orphaned final file
-          await defaultStorageService.unlinkFile(finalFilePath);
-          try {
-            await mediaService.markUploadFailed(asset.id);
-          } catch (markErr: any) {
-            fastify.log.warn(
-              { assetId: asset.id, err: markErr?.message },
-              "Failed to mark asset as failed",
-            );
-          }
-
-          return reply.status(500).send({
-            error: "internal_error",
-            message: "An internal error occurred during upload finalization",
-          });
-        }
-
-        // Outcome cannot be determined (database unreachable).
-        // Preserve final file and log for reconciliation.
         fastify.log.error(
           { assetId: asset.id, finalFilePath },
           "CRITICAL: Upload commit outcome uncertain for asset; preserving file at final path for reconciliation",
@@ -461,7 +461,7 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
       request.raw.off("error", teardownStream);
 
       // Only unlink temp file if upload did not succeed and temp file wasn't renamed
-      if (!uploadSucceeded && !fileRenamedToFinal) {
+      if (ownsTempFile && !uploadSucceeded && !fileRenamedToFinal) {
         await defaultStorageService.unlinkFile(tempFilePath);
       }
     }

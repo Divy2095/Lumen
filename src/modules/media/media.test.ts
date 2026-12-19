@@ -18,7 +18,7 @@ import {
   LocalStorageService,
 } from "../../shared/storage/local-storage.service.js";
 import { MediaService } from "./media.service.js";
-import { InvalidStateTransitionError } from "./media.types.js";
+import { InvalidStateTransitionError, UploadNotCommittedError } from "./media.types.js";
 
 // Dedicated test database
 const TEST_STORAGE_DIR = testStorageDirectory("media");
@@ -857,11 +857,11 @@ describe("Media Ingestion API (Milestone 2)", () => {
       });
       const registered = JSON.parse(regRes.payload);
 
-      // Mock mediaService.finalizeUpload to simulate database failure during finalization
+      // Simulate a finalization failure before COMMIT was sent.
       const originalFinalize = MediaService.prototype.finalizeUpload;
       MediaService.prototype.finalizeUpload = async () => {
-        throw new Error(
-          "Simulated PostgreSQL disconnect during finalization commit",
+        throw new UploadNotCommittedError(
+          "Simulated PostgreSQL disconnect before finalization commit",
         );
       };
 

@@ -18,6 +18,8 @@ const integration = new Set([
   "workers/worker.test.ts",
 ]);
 const safe = new Set([
+  "modules/media/mp4-validator.test.ts",
+  "modules/media/upload-publication.test.ts",
   "modules/media/rendition-http.test.ts",
   "config/redis.test.ts",
   "config/cors.test.ts",
