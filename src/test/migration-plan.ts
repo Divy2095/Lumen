@@ -11,10 +11,11 @@ export async function readTestMigrationPlan(
     "002_add_transcoding_config.sql",
     "003_webhook_contract.sql",
     "004_webhook_encryption_key_metadata.sql",
+    "005_upload_claims.sql",
   ];
   if (names.join(",") !== expected.join(","))
     throw new Error(
-      "Test migration plan requires review: expected migrations 001, 002, 003, and 004 only",
+      "Test migration plan requires review: expected migrations 001 through 005 only",
     );
   return await Promise.all(
     names.map(async (name) => {

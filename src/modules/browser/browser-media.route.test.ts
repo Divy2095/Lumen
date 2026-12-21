@@ -160,7 +160,7 @@ async function fixture(
           file_size_bytes: String(values[4]),
           uploaded_bytes: "0",
           upload_token_hash: String(values[5]),
-          upload_token_expires_at: new Date(String(values[6])),
+          upload_token_expires_at: new Date(Date.now() + Number(values[6]) * 1000),
         };
         assets.set(row.id, row);
         return { rows: [row] };
@@ -218,6 +218,13 @@ async function fixture(
         return { rows: jobs };
       }
       if (sql.includes("FROM media_outputs")) return { rows: [] };
+      if (sql.includes("jsonb_set")) {
+        const row = assets.get(String(values[0]));
+        if (!row || row.upload_token_hash !== values[1]) return { rows: [] };
+        row.upload_token_hash = null;
+        row.metadata.consumed_token_hash = String(values[1]);
+        return { rows: [{ ...row, upload_claim_id: values[2] }] };
+      }
       if (sql.includes("FROM media_assets")) {
         const row = assets.get(String(values[0]));
         if (sql.includes("project_id = $2"))
@@ -227,18 +234,12 @@ async function fixture(
             ? [
                 {
                   ...row,
+                  token_expired: row.upload_token_expires_at ? row.upload_token_expires_at.getTime() <= Date.now() : null,
                   consumed_token_hash: row.metadata.consumed_token_hash,
                 },
               ]
             : [],
         };
-      }
-      if (sql.includes("jsonb_set")) {
-        const row = assets.get(String(values[0]));
-        if (!row || row.upload_token_hash !== values[1]) return { rows: [] };
-        row.upload_token_hash = null;
-        row.metadata.consumed_token_hash = String(values[1]);
-        return { rows: [row] };
       }
       throw new Error(`Unexpected test SQL: ${sql}`);
     },

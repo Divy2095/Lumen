@@ -1,4 +1,7 @@
 import { resolve } from "node:path";
+import { integerSetting, MAX_TIMER_MS } from "./media-processing.js";
+
+export const UPLOAD_FINALIZATION_ALLOWANCE_MS = 30_000;
 
 export interface StorageConfig {
   baseDir: string;
@@ -14,9 +17,9 @@ export function getStorageConfig(): StorageConfig {
   const tempDir = resolve(baseDir, ".tmp");
   const maxUploadSizeBytes = 100 * 1024 * 1024; // 100 MB MVP limit
   const uploadTokenTtlSeconds = 3600; // 1 hour token lifetime
-  const maxUploadDurationMs = process.env.STORAGE_MAX_UPLOAD_DURATION_MS
-    ? parseInt(process.env.STORAGE_MAX_UPLOAD_DURATION_MS, 10)
-    : 15 * 60 * 1000; // 15 minutes default transfer time
+  const maxUploadDurationMs = integerSetting(
+    "STORAGE_MAX_UPLOAD_DURATION_MS", undefined, 15 * 60 * 1000, MAX_TIMER_MS,
+  );
   const uploadInactivityTimeoutMs = process.env.STORAGE_INACTIVITY_TIMEOUT_MS
     ? parseInt(process.env.STORAGE_INACTIVITY_TIMEOUT_MS, 10)
     : 30 * 1000; // 30 seconds default inactivity timeout

@@ -195,6 +195,7 @@ it("statically checks migration order and separates up SQL from destructive down
       "002_add_transcoding_config.sql",
       "003_webhook_contract.sql",
       "004_webhook_encryption_key_metadata.sql",
+      "005_upload_claims.sql",
     ],
   );
   assert.match(plan[0]!.up, /CREATE TABLE media_assets/);

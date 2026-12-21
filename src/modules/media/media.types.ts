@@ -73,20 +73,20 @@ export interface MediaAssetPublic {
   skipped_profiles?: SkippedProfile[] | undefined;
 }
 
-export interface ClaimUploadResult {
-  claimed: boolean;
-  reason?:
+export interface UploadAsset {
+  id: string;
+  projectId: string;
+  fileSizeBytes: number;
+  storageKey: string;
+}
+
+export type ClaimUploadResult<T extends UploadAsset = UploadAsset> =
+  | { claimed: true; asset: T }
+  | { claimed: false; reason:
     | "invalid_token"
     | "expired"
     | "already_uploaded"
-    | "in_progress_or_consumed";
-  asset?: {
-    id: string;
-    projectId: string;
-    fileSizeBytes: number;
-    storageKey: string;
-  };
-}
+    | "in_progress_or_consumed" };
 
 export interface RenditionDeliveryResult {
   status:

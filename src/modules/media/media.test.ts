@@ -859,7 +859,9 @@ describe("Media Ingestion API (Milestone 2)", () => {
 
       // Simulate a finalization failure before COMMIT was sent.
       const originalFinalize = MediaService.prototype.finalizeUpload;
-      MediaService.prototype.finalizeUpload = async () => {
+      MediaService.prototype.finalizeUpload = async (_id, _bytes, claim) => {
+        assert.ok(claim);
+        await claim.publish();
         throw new UploadNotCommittedError(
           "Simulated PostgreSQL disconnect before finalization commit",
         );
@@ -882,9 +884,10 @@ describe("Media Ingestion API (Milestone 2)", () => {
         assert.strictEqual(body.error, "internal_error");
 
         // Verify destination file was unlinked and does not remain orphaned
-        const destinationPath = defaultStorageService.resolvePath(
-          `media/${activeProjectId}/${registered.id}/original.mp4`,
+        const dbCheck = await testPool.query<{ storage_key: string; status: string }>(
+          "SELECT storage_key, status FROM media_assets WHERE id = $1", [registered.id],
         );
+        const destinationPath = defaultStorageService.resolvePath(dbCheck.rows[0]!.storage_key);
         const exists = await defaultStorageService.fileExists(destinationPath);
         assert.strictEqual(
           exists,
@@ -893,10 +896,6 @@ describe("Media Ingestion API (Milestone 2)", () => {
         );
 
         // Asset must be marked failed
-        const dbCheck = await testPool.query(
-          `SELECT status FROM media_assets WHERE id = $1;`,
-          [registered.id],
-        );
         assert.strictEqual(dbCheck.rows[0]!.status, "failed");
       } finally {
         MediaService.prototype.finalizeUpload = originalFinalize;
@@ -923,7 +922,9 @@ describe("Media Ingestion API (Milestone 2)", () => {
       const originalCheck = MediaService.prototype.checkAssetStatus;
 
       // Simulate both finalize and status check failing (uncertain outcome)
-      MediaService.prototype.finalizeUpload = async () => {
+      MediaService.prototype.finalizeUpload = async (_id, _bytes, claim) => {
+        assert.ok(claim);
+        await claim.publish();
         throw new Error("Connection terminated unexpectedly");
       };
       MediaService.prototype.checkAssetStatus = async () => {
@@ -945,9 +946,10 @@ describe("Media Ingestion API (Milestone 2)", () => {
         assert.strictEqual(uploadRes.statusCode, 500);
 
         // When outcome cannot be determined, file MUST be preserved for manual reconciliation
-        const destinationPath = defaultStorageService.resolvePath(
-          `media/${activeProjectId}/${registered.id}/original.mp4`,
+        const dbCheck = await testPool.query<{ storage_key: string }>(
+          "SELECT storage_key FROM media_assets WHERE id = $1", [registered.id],
         );
+        const destinationPath = defaultStorageService.resolvePath(dbCheck.rows[0]!.storage_key);
         const exists = await defaultStorageService.fileExists(destinationPath);
         assert.strictEqual(
           exists,
@@ -1125,10 +1127,15 @@ describe("Media Ingestion API (Milestone 2)", () => {
       await new Promise((r) => setTimeout(r, 100));
 
       // Temp file must be unlinked
+      const dbCheck = await testPool.query<{ status: string; upload_claim_id: string }>(
+        "SELECT status, upload_claim_id FROM media_assets WHERE id = $1", [registered.id],
+      );
+      const claimed = dbCheck.rows[0]!;
+      assert.ok(claimed.upload_claim_id);
       const tempPath = resolve(
         TEST_STORAGE_DIR,
         ".tmp",
-        `${registered.id}.upload.tmp`,
+        `${registered.id}.${claimed.upload_claim_id}.upload.tmp`,
       );
       const tempExists = await defaultStorageService.fileExists(tempPath);
       assert.strictEqual(
@@ -1138,11 +1145,7 @@ describe("Media Ingestion API (Milestone 2)", () => {
       );
 
       // Asset marked failed in DB
-      const dbCheck = await testPool.query(
-        `SELECT status FROM media_assets WHERE id = $1;`,
-        [registered.id],
-      );
-      assert.strictEqual(dbCheck.rows[0]!.status, "failed");
+      assert.strictEqual(claimed.status, "failed");
     });
   });
 

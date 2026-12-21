@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readTestMigrationPlan } from "./migration-plan.js";
 
-it("returns only the reviewed 001/002/003/004 up sections and excludes the forward-only down guard", async () => {
+it("returns only the reviewed 001 through 005 up sections", async () => {
   const plan = await readTestMigrationPlan();
   assert.deepEqual(
     plan.map((entry) => entry.name),
@@ -14,6 +14,7 @@ it("returns only the reviewed 001/002/003/004 up sections and excludes the forwa
       "002_add_transcoding_config.sql",
       "003_webhook_contract.sql",
       "004_webhook_encryption_key_metadata.sql",
+      "005_upload_claims.sql",
     ],
   );
   assert.match(
@@ -35,19 +36,20 @@ it("fails closed for missing, extra, or unsafe migration files", async () => {
       "002_add_transcoding_config.sql",
       "003_webhook_contract.sql",
       "004_webhook_encryption_key_metadata.sql",
+      "005_upload_claims.sql",
     ];
     for (const name of names)
       await writeFile(
         join(directory, name),
         "-- Up Migration\nSELECT 1;\n-- Down Migration\nSELECT 1;\n",
       );
-    assert.equal((await readTestMigrationPlan(directory)).length, 4);
+    assert.equal((await readTestMigrationPlan(directory)).length, 5);
     await writeFile(
-      join(directory, "005_unreviewed.sql"),
+      join(directory, "006_unreviewed.sql"),
       "-- Up Migration\nSELECT 1;\n-- Down Migration\n",
     );
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
-    await rm(join(directory, "005_unreviewed.sql"));
+    await rm(join(directory, "006_unreviewed.sql"));
     await rm(join(directory, names[2]!));
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
     for (const unsafe of [
@@ -69,6 +71,16 @@ it("fails closed for missing, extra, or unsafe migration files", async () => {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+it("005 adds a nullable, paired finite upload claim without rewriting historical rows", async () => {
+  const up = (await readTestMigrationPlan())[4]!.up;
+  assert.match(up, /ADD COLUMN upload_claim_id UUID NULL/);
+  assert.match(up, /ADD COLUMN upload_claim_deadline_at TIMESTAMPTZ NULL/);
+  assert.match(up, /upload_claim_id IS NULL AND upload_claim_deadline_at IS NULL/);
+  assert.match(up, /upload_claim_id IS NOT NULL AND upload_claim_deadline_at IS NOT NULL\s+AND isfinite/);
+  assert.doesNotMatch(up, /^\s*(UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/im);
+  assert.match(await readFile("migrations/005_upload_claims.sql", "utf8"), /Migration 005 is forward-only/);
 });
 
 it("004 preserves historical ciphertext and guards new managed metadata without weakening 003", async () => {

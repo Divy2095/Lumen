@@ -284,6 +284,12 @@ it("stale cleanup preserves active uploads and fails closed when ownership check
     );
     await writeFile(path, "active upload");
     await utimes(path, new Date(0), new Date(0));
+    const claimedPath = join(
+      f.storage.getTempDir(),
+      "00000000-0000-0000-0000-000000000002.00000000-0000-0000-0000-000000000003.upload.tmp",
+    );
+    await writeFile(claimedPath, "claimed upload");
+    await utimes(claimedPath, new Date(0), new Date(0));
     const active = await f.storage.cleanupStaleTempFiles(1, async () => true);
     assert.equal(active.deleted, 0);
     assert.equal(await f.storage.fileExists(path), true);
@@ -295,6 +301,7 @@ it("stale cleanup preserves active uploads and fails closed when ownership check
     const orphan = await f.storage.cleanupStaleTempFiles(1, async () => false);
     assert.equal(orphan.deleted, 1);
     assert.equal(await f.storage.fileExists(path), false);
+    assert.equal(await f.storage.fileExists(claimedPath), true);
   } finally {
     await f.close();
   }

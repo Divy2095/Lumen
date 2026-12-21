@@ -1,12 +1,13 @@
 import type { Pool, PoolClient } from "pg";
 import { uuidv7 } from "uuidv7";
 import { generateUploadToken, hashSha256 } from "../../shared/crypto.js";
-import { getStorageConfig } from "../../config/storage.js";
+import { getStorageConfig, UPLOAD_FINALIZATION_ALLOWANCE_MS } from "../../config/storage.js";
 import {
   type RegisterMediaInput,
   type RegisterMediaResponse,
   type MediaAssetPublic,
   type ClaimUploadResult,
+  type UploadAsset,
   type ThumbnailInfo,
   type TranscodingStatusInfo,
   type TranscodingRenditionInfo,
@@ -36,9 +37,6 @@ export class MediaService {
     const config = getStorageConfig();
 
     const { token: uploadToken, hash: uploadTokenHash } = generateUploadToken();
-    const expiresAt = new Date(
-      Date.now() + config.uploadTokenTtlSeconds * 1000,
-    );
     const storageKey = `media/${projectId}/${assetId}/original.mp4`;
 
     // Validate transcoding configuration if supplied
@@ -67,8 +65,10 @@ export class MediaService {
         created_at,
         updated_at
       )
-      VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8, $9, 'uploading', NOW(), NOW())
-      RETURNING id, project_id, status, original_filename, mime_type, file_size_bytes, uploaded_bytes, transcoding_config, created_at;
+      VALUES ($1, $2, $3, $4, $5, 0, $6, clock_timestamp() + ($7 * interval '1 second'),
+              $8, $9, 'uploading', NOW(), NOW())
+      RETURNING id, project_id, status, original_filename, mime_type, file_size_bytes, uploaded_bytes,
+                transcoding_config, created_at, upload_token_expires_at;
     `;
 
     const result = await this.db.query<{
@@ -81,6 +81,7 @@ export class MediaService {
       uploaded_bytes: string;
       transcoding_config: TranscodingConfig | null;
       created_at: Date;
+      upload_token_expires_at: Date;
     }>(query, [
       assetId,
       projectId,
@@ -88,7 +89,7 @@ export class MediaService {
       input.mime_type,
       input.file_size_bytes,
       uploadTokenHash,
-      expiresAt.toISOString(),
+      config.uploadTokenTtlSeconds,
       storageKey,
       transcodingConfig ? JSON.stringify(transcodingConfig) : null,
     ]);
@@ -105,7 +106,7 @@ export class MediaService {
       uploaded_bytes: Number(row.uploaded_bytes),
       upload_token: uploadToken,
       upload_url: `/v1/media/${row.id}/upload`,
-      upload_expires_at: expiresAt.toISOString(),
+      upload_expires_at: row.upload_token_expires_at.toISOString(),
       created_at: row.created_at.toISOString(),
       transcoding_config: row.transcoding_config ?? undefined,
     };
@@ -130,7 +131,7 @@ export class MediaService {
         storage_key,
         status,
         upload_token_hash,
-        upload_token_expires_at,
+        upload_token_expires_at <= clock_timestamp() AS token_expired,
         metadata->>'consumed_token_hash' AS consumed_token_hash
       FROM media_assets
       WHERE id = $1;
@@ -143,7 +144,7 @@ export class MediaService {
       storage_key: string;
       status: string;
       upload_token_hash: string | null;
-      upload_token_expires_at: Date | null;
+      token_expired: boolean | null;
       consumed_token_hash: string | null;
     }>(query, [assetId]);
 
@@ -155,10 +156,7 @@ export class MediaService {
 
     // Check active token match
     if (row.upload_token_hash === tokenHash) {
-      if (
-        row.upload_token_expires_at &&
-        row.upload_token_expires_at.getTime() <= Date.now()
-      ) {
+      if (row.token_expired) {
         return { claimed: false, reason: "expired" };
       }
       if (row.status !== "uploading") {
@@ -204,26 +202,35 @@ export class MediaService {
   async claimUploadToken(
     assetId: string,
     rawUploadToken: string,
-  ): Promise<ClaimUploadResult> {
+    transferDurationMs = getStorageConfig().maxUploadDurationMs,
+  ): Promise<ClaimUploadResult<UploadAsset & { claimId: string }>> {
     const tokenHash = hashSha256(rawUploadToken);
+    const claimId = uuidv7();
 
     const query = `
+      WITH locked AS MATERIALIZED (
+        SELECT id AS locked_id FROM media_assets
+        WHERE id = $1 AND status = 'uploading'
+          AND upload_token_hash = $2 AND upload_claim_id IS NULL
+        FOR UPDATE
+      )
       UPDATE media_assets
       SET
         upload_token_hash = NULL,
         upload_token_expires_at = NULL,
+        upload_claim_id = $3,
+        upload_claim_deadline_at = clock_timestamp() + ($4 * interval '1 millisecond'),
+        storage_key = format('media/%s/%s/uploads/%s/original.mp4', project_id, id, $3::uuid),
         metadata = jsonb_set(
           COALESCE(metadata, '{}'::jsonb),
           '{consumed_token_hash}',
           to_jsonb($2::text)
         ),
         updated_at = NOW()
-      WHERE
-        id = $1
-        AND status = 'uploading'
-        AND upload_token_hash = $2
-        AND (upload_token_expires_at IS NULL OR upload_token_expires_at > NOW())
-      RETURNING id, project_id, file_size_bytes, storage_key;
+      FROM locked
+      WHERE id = locked_id
+        AND (upload_token_expires_at IS NULL OR upload_token_expires_at > clock_timestamp())
+      RETURNING id, project_id, file_size_bytes, storage_key, upload_claim_id;
     `;
 
     const result = await this.db.query<{
@@ -231,10 +238,12 @@ export class MediaService {
       project_id: string;
       file_size_bytes: string;
       storage_key: string;
-    }>(query, [assetId, tokenHash]);
+      upload_claim_id: string;
+    }>(query, [assetId, tokenHash, claimId, transferDurationMs + UPLOAD_FINALIZATION_ALLOWANCE_MS]);
 
-    if (result.rows.length > 0) {
-      const row = result.rows[0]!;
+    const row = result.rows[0];
+    if (row) {
+      if (row.upload_claim_id !== claimId) throw new Error("Upload claim acknowledgement mismatch");
       return {
         claimed: true,
         asset: {
@@ -242,6 +251,7 @@ export class MediaService {
           projectId: row.project_id,
           fileSizeBytes: Number(row.file_size_bytes),
           storageKey: row.storage_key,
+          claimId,
         },
       };
     }
@@ -253,13 +263,13 @@ export class MediaService {
   private async inspectClaimFailure(
     assetId: string,
     tokenHash: string,
-  ): Promise<ClaimUploadResult> {
+  ): Promise<Extract<ClaimUploadResult, { claimed: false }>> {
     const inspectQuery = `
       SELECT
         id,
         status,
         upload_token_hash,
-        upload_token_expires_at,
+        upload_token_expires_at <= clock_timestamp() AS token_expired,
         metadata->>'consumed_token_hash' AS consumed_token_hash
       FROM media_assets
       WHERE id = $1;
@@ -269,7 +279,7 @@ export class MediaService {
       id: string;
       status: string;
       upload_token_hash: string | null;
-      upload_token_expires_at: Date | null;
+      token_expired: boolean | null;
       consumed_token_hash: string | null;
     }>(inspectQuery, [assetId]);
 
@@ -285,10 +295,10 @@ export class MediaService {
       return { claimed: false, reason: "in_progress_or_consumed" };
     }
 
-    if (
-      row.upload_token_expires_at &&
-      row.upload_token_expires_at.getTime() <= Date.now()
-    ) {
+    if (row.upload_token_hash !== tokenHash)
+      return { claimed: false, reason: "invalid_token" };
+
+    if (row.token_expired) {
       return { claimed: false, reason: "expired" };
     }
 
@@ -302,11 +312,13 @@ export class MediaService {
    * 2. Creates the required background processing job records (extract_metadata, generate_thumbnail).
    * 3. Inserts corresponding transactional outbox event records for reliable queue dispatch.
    *
-   * If any step fails, the entire transaction rolls back cleanly.
+   * Claimless internal callers can finalize only legacy rows.
+   * An error after sending COMMIT requires a status read to confirm the outcome.
    */
   async finalizeUpload(
     assetId: string,
     uploadedBytes: number,
+    claim?: { id: string; publish: () => Promise<void> },
   ): Promise<MediaAssetPublic> {
     let client: PoolClient | undefined;
     let transactionOpen = false;
@@ -315,16 +327,27 @@ export class MediaService {
       client = await this.db.connect();
       transactionOpen = true;
       await client.query("BEGIN");
+      if (claim) {
+        await client.query("SET LOCAL statement_timeout = '5s'");
+        await client.query("SET LOCAL idle_in_transaction_session_timeout = '10s'");
+      }
 
       // 1. Transition media asset from 'uploading' to 'ready'
       const updateAssetQuery = `
+        WITH locked AS MATERIALIZED (
+          SELECT id AS locked_id FROM media_assets
+          WHERE id = $1 AND status = 'uploading'
+            AND upload_claim_id IS NOT DISTINCT FROM $3::uuid
+          FOR UPDATE
+        )
         UPDATE media_assets
         SET status = 'ready',\
             uploaded_bytes = $2,\
             upload_token_hash = NULL,\
             upload_token_expires_at = NULL,\
             updated_at = NOW()\
-        WHERE id = $1 AND status = 'uploading'
+        FROM locked
+        WHERE id = locked_id AND ($3::uuid IS NULL OR upload_claim_deadline_at > clock_timestamp())
         RETURNING id, project_id, status, original_filename, mime_type, file_size_bytes, uploaded_bytes, transcoding_config, created_at, updated_at;
       `;
 
@@ -339,15 +362,18 @@ export class MediaService {
         transcoding_config: TranscodingConfig | null;
         created_at: Date;
         updated_at: Date;
-      }>(updateAssetQuery, [assetId, uploadedBytes]);
+      }>(updateAssetQuery, [assetId, uploadedBytes, claim?.id ?? null]);
 
       if (assetResult.rowCount === 0) {
         throw new InvalidStateTransitionError(
-          `Cannot finalize asset "${assetId}": asset is not in "uploading" status`,
+          `Cannot finalize asset "${assetId}": upload state or claim is no longer valid`,
         );
       }
 
       const assetRow = assetResult.rows[0]!;
+
+      // The transition is still uncommitted and holds the asset row lock.
+      await claim?.publish();
 
       // 2. Define processing jobs to create for the ingested video
       const initialJobs = [
@@ -434,6 +460,15 @@ export class MediaService {
         publicAsset.transcoding_config = assetRow.transcoding_config;
       }
 
+      if (claim) {
+        const active = await client.query(
+          `SELECT 1 FROM media_assets
+           WHERE id = $1 AND upload_claim_id = $2 AND upload_claim_deadline_at > clock_timestamp()`,
+          [assetId, claim.id],
+        );
+        if (active.rowCount !== 1)
+          throw new InvalidStateTransitionError("Upload claim expired before finalization");
+      }
       commitAttempted = true;
       await client.query("COMMIT");
       transactionOpen = false;
@@ -458,13 +493,13 @@ export class MediaService {
   /**
    * Checks current asset status.
    */
-  async checkAssetStatus(assetId: string): Promise<string | null> {
+  async checkAssetStatus(assetId: string, claimId: string | null = null): Promise<string | null> {
     const query = `
       SELECT status
       FROM media_assets
-      WHERE id = $1;
+      WHERE id = $1 AND upload_claim_id IS NOT DISTINCT FROM $2::uuid;
     `;
-    const result = await this.db.query<{ status: string }>(query, [assetId]);
+    const result = await this.db.query<{ status: string }>(query, [assetId, claimId]);
     return result.rows[0]?.status ?? null;
   }
 
@@ -485,16 +520,23 @@ export class MediaService {
   /**
    * Transitions an asset from 'uploading' to 'failed' on unrecoverable stream error.
    */
-  async markUploadFailed(assetId: string): Promise<boolean> {
+  async markUploadFailed(assetId: string, claimId: string | null = null): Promise<boolean> {
     const query = `
+      WITH locked AS MATERIALIZED (
+        SELECT id AS locked_id FROM media_assets
+        WHERE id = $1 AND status = 'uploading'
+          AND upload_claim_id IS NOT DISTINCT FROM $2::uuid
+        FOR UPDATE
+      )
       UPDATE media_assets
       SET status = 'failed',
           upload_token_hash = NULL,
           upload_token_expires_at = NULL,
           updated_at = NOW()
-      WHERE id = $1 AND status = 'uploading';
+      FROM locked
+      WHERE id = locked_id AND ($2::uuid IS NULL OR upload_claim_deadline_at > clock_timestamp());
     `;
-    const result = await this.db.query(query, [assetId]);
+    const result = await this.db.query(query, [assetId, claimId]);
     return result.rowCount === 1;
   }
 

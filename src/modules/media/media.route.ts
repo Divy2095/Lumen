@@ -148,7 +148,7 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
       assetId,
       rawUploadToken,
     );
-    if (!preflight.claimed || !preflight.asset) {
+    if (!preflight.claimed) {
       switch (preflight.reason) {
         case "invalid_token":
           return reply.status(401).send({
@@ -187,8 +187,9 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
     const claimResult = await mediaService.claimUploadToken(
       assetId,
       rawUploadToken,
+      storageConfig.maxUploadDurationMs,
     );
-    if (!claimResult.claimed || !claimResult.asset) {
+    if (!claimResult.claimed) {
       switch (claimResult.reason) {
         case "invalid_token":
           return reply.status(401).send({
@@ -218,10 +219,10 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
     const asset = claimResult.asset;
 
     // 6. Prepare temporary file stream and lifecycle trackers
-    const tempFileName = `${asset.id}.upload.tmp`;
+    const tempFileName = `${asset.id}.${asset.claimId}.upload.tmp`;
+    const finalFilePath = defaultStorageService.resolvePath(asset.storageKey);
     const { writeStream, tempFilePath } =
       defaultStorageService.createTempWriteStream(tempFileName);
-    const finalFilePath = defaultStorageService.resolvePath(asset.storageKey);
     const inspector = new Mp4StreamInspector(asset.fileSizeBytes);
 
     let fileRenamedToFinal = false;
@@ -259,7 +260,7 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
           "Upload stream timed out due to inactivity",
         );
         try {
-          await mediaService.markUploadFailed(asset.id);
+          await mediaService.markUploadFailed(asset.id, asset.claimId);
         } catch {}
         reply.header("Connection", "close");
         reply.status(408).send({
@@ -278,7 +279,7 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         "Upload exceeded maximum duration window",
       );
       try {
-        await mediaService.markUploadFailed(asset.id);
+        await mediaService.markUploadFailed(asset.id, asset.claimId);
       } catch {}
       reply.header("Connection", "close");
       reply.status(408).send({
@@ -297,7 +298,13 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
     request.raw.on("error", teardownStream);
 
     try {
-      await pipeline(request.raw, inspector, writeStream);
+      try {
+        await pipeline(request.raw, inspector, writeStream);
+      } finally {
+        if (durationTimer) clearTimeout(durationTimer);
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        request.raw.off("data", resetInactivityTimer);
+      }
 
       // If a timeout already fired, abort finalization
       if (timedOut) {
@@ -314,15 +321,18 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         throw mismatchErr;
       }
 
-      // Commit temporary file to final storage key
-      await defaultStorageService.commitFile(tempFilePath, asset.storageKey);
-      fileRenamedToFinal = true;
-
       // Finalize PostgreSQL state (uploading -> ready)
       try {
         const publicAsset = await mediaService.finalizeUpload(
           asset.id,
           receivedBytes,
+          {
+            id: asset.claimId,
+            publish: async () => {
+              await defaultStorageService.commitFile(tempFilePath, asset.storageKey);
+              fileRenamedToFinal = true;
+            },
+          },
         );
         uploadSucceeded = true;
         fastify.log.info(
@@ -340,8 +350,8 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         // An ambiguous COMMIT must never authorize removal.
         if (finalizeErr instanceof UploadNotCommittedError) {
           try {
-            if (await mediaService.markUploadFailed(asset.id)) {
-              if (!(await defaultStorageService.unlinkFile(finalFilePath))) {
+            if (await mediaService.markUploadFailed(asset.id, asset.claimId)) {
+              if (fileRenamedToFinal && !(await defaultStorageService.unlinkFile(finalFilePath))) {
                 fastify.log.warn({ assetId: asset.id }, "Failed to remove unpublished original");
               }
               return reply.status(500).send({
@@ -357,7 +367,7 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         // Only a positive read can confirm success. An older snapshot may miss COMMIT.
         let confirmedStatus: string | null = null;
         try {
-          confirmedStatus = await mediaService.checkAssetStatus(asset.id);
+          confirmedStatus = await mediaService.checkAssetStatus(asset.id, asset.claimId);
         } catch (statusCheckErr: any) {
           fastify.log.error(
             { assetId: asset.id, err: statusCheckErr?.message },
@@ -377,7 +387,7 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
 
         fastify.log.error(
           { assetId: asset.id, finalFilePath },
-          "CRITICAL: Upload commit outcome uncertain for asset; preserving file at final path for reconciliation",
+          "Upload finalization not confirmed; preserving any published original",
         );
 
         return reply.status(500).send({
@@ -397,7 +407,7 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
 
       // Mark asset failed in DB
       try {
-        await mediaService.markUploadFailed(asset.id);
+        await mediaService.markUploadFailed(asset.id, asset.claimId);
       } catch (markErr: any) {
         fastify.log.warn(
           { assetId: asset.id, err: markErr?.message },

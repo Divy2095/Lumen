@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 const integration = new Set([
   "database/schema.test.ts",
   "modules/media/media.test.ts",
+  "modules/media/upload-claims.integration.test.ts",
   "database/webhook-schema.integration.test.ts",
   "database/webhook-encryption.integration.test.ts",
   "modules/webhooks/webhook-management.integration.test.ts",

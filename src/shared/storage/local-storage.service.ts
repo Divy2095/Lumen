@@ -174,6 +174,8 @@ export class LocalStorageService implements StorageService {
       const now = Date.now();
 
       for (const entry of entries) {
+        // Claim-scoped uploads are retained for explicit recovery.
+        if (/^[0-9a-f-]+\.[0-9a-f-]+\.upload\.tmp$/i.test(entry)) continue;
         const fullPath = resolve(tempDir, entry);
         try {
           this.checkedPath(fullPath);
