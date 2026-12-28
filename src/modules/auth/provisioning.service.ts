@@ -82,7 +82,7 @@ function keyMetadata(row: KeyRow, now: Date) {
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const controls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
-export function validateId(value: string): string {
+export function validateId(value: unknown): string {
   if (typeof value !== "string" || !uuid.test(value))
     throw new ProvisioningError("INVALID_UUID");
   return value.toLowerCase();
@@ -183,7 +183,22 @@ export class ProvisioningService {
     private readonly target: DatabaseTarget,
     private readonly generate = generateApiKey,
     private readonly now = () => new Date(),
+    private readonly ownerAccountId?: string,
   ) {}
+
+  static forAccount(
+    db: Pick<Client, "query">,
+    target: DatabaseTarget,
+    accountId: string,
+  ): Pick<ProvisioningService, "listKeys" | "issueKey" | "rotateKey" | "revokeKey"> {
+    return new ProvisioningService(db, target, undefined, undefined, validateId(accountId));
+  }
+
+  private projectScope(projectId: string) {
+    return this.ownerAccountId
+      ? { clause: " AND account_id = $2", values: [projectId, this.ownerAccountId] }
+      : { clause: "", values: [projectId] };
+  }
 
   async verifyTarget(): Promise<void> {
     const { rows } = await this.db.query<{
@@ -315,9 +330,10 @@ export class ProvisioningService {
 
   async getProject(id: string, requireActive = true): Promise<Project> {
     await this.verifyTarget();
+    const scope = this.projectScope(validateId(id));
     const result = await this.db.query<Project>(
-      "SELECT id, account_id, name, status FROM projects WHERE id = $1",
-      [validateId(id)],
+      `SELECT id, account_id, name, status FROM projects WHERE id = $1${scope.clause}`,
+      scope.values,
     );
     if (!result.rows[0]) throw new ProvisioningError("PROJECT_NOT_FOUND");
     if (result.rows[0].id !== validateId(id))
@@ -328,9 +344,10 @@ export class ProvisioningService {
   }
 
   async lockProject(projectId: string, requireActive: boolean): Promise<void> {
+    const scope = this.projectScope(projectId);
     const result = await this.db.query<Project>(
-      "SELECT id, account_id, name, status FROM projects WHERE id = $1 FOR UPDATE",
-      [projectId],
+      `SELECT id, account_id, name, status FROM projects WHERE id = $1${scope.clause} FOR UPDATE`,
+      scope.values,
     );
     const project = result.rows[0];
     if (!project) throw new ProvisioningError("PROJECT_NOT_FOUND");
@@ -370,9 +387,13 @@ export class ProvisioningService {
     const projectId = validateId(rawProjectId);
     try {
       await this.getProject(projectId, false);
+      const scope = this.projectScope(projectId);
+      const owned = scope.clause
+        ? ` AND EXISTS (SELECT 1 FROM projects WHERE id = $1${scope.clause})`
+        : "";
       const result = await this.db.query<KeyRow & { checked_at: Date }>(
-        `SELECT ${keyColumns}, statement_timestamp() AS checked_at FROM api_keys WHERE project_id = $1 ORDER BY created_at, id`,
-        [projectId],
+        `SELECT ${keyColumns}, statement_timestamp() AS checked_at FROM api_keys WHERE project_id = $1${owned} ORDER BY created_at, id`,
+        scope.values,
       );
       return result.rows.map((row) => {
         if (row.project_id !== projectId)
@@ -481,7 +502,8 @@ export class ProvisioningService {
     const keyId = randomUUID();
     return this.transaction({ projectId, keyId }, async () => {
       await this.lockProject(projectId, true);
-      return this.insertKey(input, projectId, keyId, this.now());
+      const now = this.ownerAccountId ? await this.databaseTime() : this.now();
+      return this.insertKey(input, projectId, keyId, now);
     });
   }
 }

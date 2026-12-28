@@ -1027,6 +1027,7 @@ describe("FFmpeg Thumbnail Generation Suite (Milestone 3.4)", () => {
     let otherProjectId: string;
     let assetId: string;
     let storage: LocalStorageService;
+    let thumbnailSizeBytes: number;
 
     before(async () => {
       pool = new Pool({
@@ -1096,6 +1097,7 @@ describe("FFmpeg Thumbnail Generation Suite (Milestone 3.4)", () => {
         thumbDiskPath,
         0.1,
       );
+      thumbnailSizeBytes = (await stat(thumbDiskPath)).size;
 
       await pool.query(
         `INSERT INTO media_assets (
@@ -1120,10 +1122,10 @@ describe("FFmpeg Thumbnail Generation Suite (Milestone 3.4)", () => {
            width, height, metadata, created_at
          ) VALUES (
            $1, $2, $3, 'thumbnail', 'thumbnail_default',
-           1, true, $4, 'image/jpeg', 6947,
+           1, true, $4, 'image/jpeg', $5,
            320, 240, '{"offset_seconds": 0.1}'::jsonb, NOW()
          );`,
-        [uuidv7(), assetId, jobId, thumbStorageKey],
+        [uuidv7(), assetId, jobId, thumbStorageKey, thumbnailSizeBytes],
       );
     });
 
@@ -1183,7 +1185,7 @@ describe("FFmpeg Thumbnail Generation Suite (Milestone 3.4)", () => {
       assert.strictEqual(body.thumbnail.mime_type, "image/jpeg");
       assert.strictEqual(body.thumbnail.width, 320);
       assert.strictEqual(body.thumbnail.height, 240);
-      assert.strictEqual(body.thumbnail.file_size_bytes, 6947);
+      assert.strictEqual(body.thumbnail.file_size_bytes, thumbnailSizeBytes);
       assert.strictEqual(body.thumbnail.url, `/v1/media/${assetId}/thumbnail`);
       // Ensure internal storage_key is NOT leaked
       assert.strictEqual(body.thumbnail.storage_key, undefined);
@@ -1205,6 +1207,8 @@ describe("FFmpeg Thumbnail Generation Suite (Milestone 3.4)", () => {
         "private, max-age=86400",
       );
       assert.ok(response.rawPayload.length > 1000);
+      assert.strictEqual(response.rawPayload.length, thumbnailSizeBytes);
+      assert.strictEqual(Number(response.headers["content-length"]), thumbnailSizeBytes);
       // Valid JPEG magic bytes
       assert.strictEqual(response.rawPayload[0], 0xff);
       assert.strictEqual(response.rawPayload[1], 0xd8);

@@ -16,6 +16,8 @@ import { processJob, type ProcessJobOptions } from "./processor.js";
 import type { FFprobeService } from "../modules/media/ffprobe.service.js";
 import type { FFmpegService } from "../modules/media/ffmpeg.service.js";
 import type { StorageService } from "../shared/storage/local-storage.service.js";
+import type { ObjectStorageReader } from "../shared/storage/object-reader.js";
+import type { OutputArtifactPublisher } from "../shared/storage/output-artifact.js";
 import type { TranscodingService } from "../modules/media/transcoding.service.js";
 
 export interface WorkerLogger {
@@ -69,6 +71,10 @@ export interface CreateWorkerOptions {
   ffprobeService?: FFprobeService | undefined;
   ffmpegService?: FFmpegService | undefined;
   storageService?: StorageService | undefined;
+  objectReader?: ObjectStorageReader | undefined;
+  outputPublisher?: OutputArtifactPublisher | undefined;
+  maxSourceBytes?: number | undefined;
+  remoteIoTimeoutMs?: number | undefined;
   transcodingService?: TranscodingService | undefined;
 }
 
@@ -143,6 +149,18 @@ export function createMediaWorker(
       }
       if (options.storageService !== undefined) {
         processOptions.storageService = options.storageService;
+      }
+      if (options.objectReader !== undefined) {
+        processOptions.objectReader = options.objectReader;
+      }
+      if (options.outputPublisher !== undefined) {
+        processOptions.outputPublisher = options.outputPublisher;
+      }
+      if (options.maxSourceBytes !== undefined) {
+        processOptions.maxSourceBytes = options.maxSourceBytes;
+      }
+      if (options.remoteIoTimeoutMs !== undefined) {
+        processOptions.remoteIoTimeoutMs = options.remoteIoTimeoutMs;
       }
       if (options.transcodingService !== undefined) {
         processOptions.transcodingService = options.transcodingService;

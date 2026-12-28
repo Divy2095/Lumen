@@ -9,6 +9,7 @@
     "outbox:publisher": "node --env-file-if-exists=.env --import tsx src/workers/outbox-publisher.ts",
     "job:test": "node --env-file-if-exists=.env --import tsx src/scripts/submit-test-job.ts",
     "provision": "node --env-file-if-exists=.env --import tsx src/scripts/provision.ts",
+    "storage:temp:list": "node --env-file-if-exists=.env --import tsx src/scripts/list-temp-files.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx src/test/run-tests.ts unit",
     "db:migrate": "node --env-file-if-exists=.env node_modules/.bin/node-pg-migrate up",
@@ -27,6 +28,7 @@
   "license": "ISC",
   "type": "module",
   "dependencies": {
+    "@aws-sdk/client-s3": "3.1197.0",
     "@fastify/cors": "^11.4.3",
     "bullmq": "^6.5.4",
     "fastify": "^5.12.7",

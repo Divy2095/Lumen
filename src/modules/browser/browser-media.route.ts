@@ -1,14 +1,17 @@
 import type { FastifyPluginAsync } from "fastify";
-import { constants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
 import { MediaService } from "../media/media.service.js";
 import type { RegisterMediaInput } from "../media/media.types.js";
+import {
+  deliverRenditionFile,
+  deliverThumbnailFile,
+} from "../media/rendition-delivery.js";
 import { registrationBodySchema } from "../media/media.schema.js";
 import { InvalidTranscodingConfigError } from "../media/transcoding-profiles.js";
 import {
   defaultStorageService,
   type StorageService,
 } from "../../shared/storage/local-storage.service.js";
+import type { ObjectStorageReader } from "../../shared/storage/object-reader.js";
 import {
   BrowserContextService,
   requireBrowserProject,
@@ -24,6 +27,7 @@ import {
 
 export const browserMediaRoutes: FastifyPluginAsync<{
   storage?: Pick<StorageService, "resolvePath" | "fileExists">;
+  objectReader?: ObjectStorageReader;
 }> = async (fastify, options) => {
   const media = new MediaService(fastify.db);
   const browserMedia = new BrowserMediaService(fastify.db);
@@ -142,24 +146,20 @@ export const browserMediaRoutes: FastifyPluginAsync<{
             error: "thumbnail_not_found",
             message: "Thumbnail not found or not ready",
           });
-      const path = storage.resolvePath(thumbnail.storageKey);
-      if (!(await storage.fileExists(path))) {
-        return reply
-          .status(404)
-          .send({
+      return deliverThumbnailFile({
+        request,
+        reply,
+        storage,
+        objectReader: options.objectReader,
+        storageKey: thumbnail.storageKey,
+        mimeType: thumbnail.mimeType,
+        fileSizeBytes: thumbnail.fileSizeBytes,
+        unavailable: () =>
+          reply.status(404).send({
             error: "thumbnail_not_found",
             message: "Thumbnail not found or not ready",
-          });
-      }
-      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-      const stream = file.createReadStream();
-      stream.on("error", (err) =>
-        request.log.error({ err }, "Thumbnail streaming error"),
-      );
-      return reply
-        .type("image/jpeg")
-        .header("Content-Length", thumbnail.fileSizeBytes)
-        .send(stream);
+          }),
+      });
     },
   );
 
@@ -171,6 +171,7 @@ export const browserMediaRoutes: FastifyPluginAsync<{
         params: browserRenditionParams,
         response: {
           200: { type: "string", format: "binary" },
+          206: { type: "string", format: "binary" },
           ...browserErrorResponses,
         },
       },
@@ -202,63 +203,20 @@ export const browserMediaRoutes: FastifyPluginAsync<{
             : "Rendition processing failed",
         });
       }
-      const { storageKey, fileSizeBytes } = rendition;
-      if (
-        rendition.status !== "ready" ||
-        rendition.mimeType !== "video/mp4" ||
-        !storageKey ||
-        !fileSizeBytes ||
-        !Number.isSafeInteger(fileSizeBytes) ||
-        fileSizeBytes < 1
-      ) {
+      if (rendition.status !== "ready") {
         return unavailable();
       }
 
-      const path = storage.resolvePath(storageKey);
-      let file;
-      try {
-        // Avoid opening a directory or special file; check the handle again after opening.
-        if (!(await lstat(path)).isFile()) return unavailable();
-        file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-      } catch (error) {
-        if (
-          ["ENOENT", "ENOTDIR", "ELOOP"].includes(
-            (error as NodeJS.ErrnoException).code ?? "",
-          )
-        ) {
-          return unavailable();
-        }
-        throw error;
-      }
-
-      let streaming = false;
-      try {
-        const stat = await file.stat();
-        if (!stat.isFile() || stat.size !== fileSizeBytes) return unavailable();
-
-        const stream = file.createReadStream({ end: fileSizeBytes - 1 });
-        const onDisconnect = () => stream.destroy();
-        reply.raw.once("close", onDisconnect);
-        stream.once("close", () =>
-          reply.raw.removeListener("close", onDisconnect),
-        );
-        stream.on("error", (err) =>
-          request.log.error({ err }, "Rendition streaming error"),
-        );
-        streaming = true;
-        try {
-          if (reply.raw.destroyed) onDisconnect();
-          return reply
-            .type("video/mp4")
-            .header("Content-Length", fileSizeBytes)
-            .send(stream);
-        } catch (error) {
-          onDisconnect();
-          throw error;
-        }
-      } finally {
-        if (!streaming) await file.close();
-      }
+      return deliverRenditionFile({
+        request,
+        reply,
+        storage,
+        objectReader: options.objectReader,
+        storageKey: rendition.storageKey,
+        mimeType: rendition.mimeType,
+        fileSizeBytes: rendition.fileSizeBytes,
+        unavailable,
+      });
     },
   );
 };

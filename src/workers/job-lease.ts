@@ -45,6 +45,10 @@ export class JobLease {
     return this.controller.signal;
   }
 
+  remainingMs(): number {
+    return Math.max(0, this.deadline - performance.now());
+  }
+
   assertOwned(): void {
     if (performance.now() >= this.deadline) this.lose();
     this.signal.throwIfAborted();

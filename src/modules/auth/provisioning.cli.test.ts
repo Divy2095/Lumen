@@ -34,6 +34,10 @@ const createArgs = [
   "Example",
 ];
 const listArgs = ["key:list", ...targetArgs, "--project-id", projectId];
+const uploadReportArgs = ["upload:expired:list", ...targetArgs, "--project-id", projectId];
+const expirationArgs = ["upload:expire", ...targetArgs, "--project-id", projectId];
+const firstPair = `${keyId}:${replacementId}`;
+const secondPair = `${accountId}:${identityId}`;
 const revokeArgs = [
   "key:revoke",
   ...targetArgs,
@@ -229,6 +233,173 @@ function fixture() {
     },
   };
 }
+
+it("parses repeated expiration claims and normalizes UUIDs", () => {
+  const uppercaseClaim = "01900000-0000-7000-8000-000000000ABC";
+  assert.deepEqual(parseProvisioningArgs([
+    ...expirationArgs, "--claim", `${keyId}:${uppercaseClaim}`, "--claim", secondPair, "--dry-run",
+  ]), {
+    command: "upload:expire",
+    target: { database: "lumen", role: "lumen" },
+    dryRun: true,
+    input: {
+      projectId,
+      claims: [
+        { asset_id: keyId, claim_id: uppercaseClaim.toLowerCase() },
+        { asset_id: accountId, claim_id: identityId },
+      ],
+    },
+  });
+});
+
+it("rejects invalid expiration selections before connecting", async () => {
+  const options = [
+    [...expirationArgs.slice(0, -2), "--claim", firstPair],
+    [...expirationArgs.slice(0, -1), "invalid", "--claim", firstPair],
+    expirationArgs,
+    [...expirationArgs, "--claim"],
+    ...["invalid", `bad:${keyId}`, `${keyId}:bad`, `${firstPair}:extra`].map(
+      pair => [...expirationArgs, "--claim", pair],
+    ),
+    [...expirationArgs, "--claim", firstPair, "--claim", firstPair],
+    [...expirationArgs, "--claim", firstPair, "--claim", `${keyId}:${identityId}`],
+    [...expirationArgs, "--claim", firstPair, "--dry-run", "--dry-run"],
+    [...expirationArgs, "--claim", firstPair, "--yes"],
+  ];
+  const batch = Array.from({ length: 21 }, (_, index) => [
+    "--claim", `01900000-0000-7000-8000-${String(index).padStart(12, "0")}:${keyId}`,
+  ]).flat();
+  options.push([...expirationArgs, ...batch]);
+  assert.doesNotThrow(() => parseProvisioningArgs([...expirationArgs, ...batch.slice(0, -2)]));
+  for (const args of options) {
+    const f = fixture();
+    assert.equal(await runProvisioningCli(args, f.io, f.connect), 1);
+    assert.deepEqual(f.events, []);
+  }
+});
+
+it("refuses non-interactive expiration before connecting but allows a sanitized preview", async () => {
+  const f = fixture();
+  f.setInteractive(false);
+  const args = [...expirationArgs, "--claim", firstPair];
+  assert.equal(await runProvisioningCli(args, f.io, f.connect), 1);
+  assert.deepEqual(f.events, []);
+  f.session.uploadExpirationService = {
+    expire: async () => assert.fail("preview must not apply expiration"),
+    preview: async ({ claims }) => claims.map(claim => ({
+      ...claim, outcome: "metadata_unusable", storage_key: "private/original.mp4", metadata: "secret",
+    })),
+  };
+  assert.equal(await runProvisioningCli([...args, "--dry-run"], f.io, f.connect), 0);
+  assert.equal(f.questions(), 0);
+  assert.deepEqual(JSON.parse(f.output.at(-1)!), {
+    mode: "preview", projectId,
+    results: [{ asset_id: keyId, claim_id: replacementId, outcome: "metadata_unusable" }],
+  });
+});
+
+it("binds confirmation to the full selection and preserves partial results in input order", async () => {
+  const args = [...expirationArgs, "--claim", firstPair, "--claim", secondPair];
+  const f = fixture();
+  f.session.uploadExpirationService = {
+    preview: async () => assert.fail("apply must not run preview"),
+    expire: async ({ claims }) => {
+      f.events.push("expire");
+      return [
+        { ...claims[0]!, outcome: "expired" },
+        { ...claims[1]!, outcome: "not_committed" },
+      ];
+    },
+  };
+  const prefix = `upload:expire lumen lumen ${projectId}`;
+  f.setAnswer(`${prefix} ${firstPair}`);
+  assert.equal(await runProvisioningCli(args, f.io, f.connect), 2);
+  f.setAnswer(`${prefix} ${secondPair} ${firstPair}`);
+  assert.equal(await runProvisioningCli(args, f.io, f.connect), 2);
+  assert.ok(!f.events.includes("expire"));
+  f.setAnswer(`${prefix} ${firstPair} ${secondPair}`);
+  assert.equal(await runProvisioningCli(args, f.io, f.connect), 1);
+  assert.deepEqual(f.events.slice(-4), ["connect", "verify", "expire", "close"]);
+  assert.match(f.output[1]!, /Selected upload claims/);
+  assert.ok(f.output.some(line => line.includes(JSON.stringify(f.session.endpoint.host))));
+  assert.deepEqual(JSON.parse(f.output.at(-1)!).results, [
+    { asset_id: keyId, claim_id: replacementId, outcome: "expired" },
+    { asset_id: accountId, claim_id: identityId, outcome: "not_committed" },
+  ]);
+});
+
+it("sanitizes database errors during expiration preview", async () => {
+  const f = fixture();
+  f.session.uploadExpirationService = {
+    expire: async () => assert.fail("preview must not apply expiration"),
+    preview: async () => { throw new Error("postgresql://user:secret@localhost"); },
+  };
+  assert.equal(await runProvisioningCli([...expirationArgs, "--claim", firstPair, "--dry-run"], f.io, f.connect), 1);
+  assert.deepEqual(f.errors, ["Provisioning failed. Internal details have been suppressed."]);
+});
+
+it("parses the upload report with an explicit project and bounded decimal page size", () => {
+  const command = parseProvisioningArgs(uploadReportArgs);
+  assert.equal(command.command, "upload:expired:list");
+  assert.deepEqual(command.input, { projectId, limit: 50 });
+  const max = parseProvisioningArgs([...uploadReportArgs, "--limit", "200"]);
+  assert.equal(max.command, "upload:expired:list");
+  assert.equal(max.input.limit, 200);
+  for (const value of ["0", "201", "-1", "1e2", "2.0", " 2"])
+    assert.throws(() => parseProvisioningArgs([...uploadReportArgs, "--limit", value]), {
+      code: "INVALID_UPLOAD_REPORT_LIMIT",
+    });
+  for (const args of [["upload:expired:list", ...targetArgs], [...uploadReportArgs.slice(0, -1), "invalid"]])
+    assert.throws(() => parseProvisioningArgs(args), { code: "INVALID_UUID" });
+  assert.throws(() => parseProvisioningArgs([...uploadReportArgs, "--limit", "1", "--limit", "2"]), {
+    code: "INVALID_ARGUMENTS",
+  });
+});
+
+it("lists expired uploads on a verified target with redirected output and no prompt or write", async () => {
+  const f = fixture();
+  f.setInteractive(false);
+  const report = { as_of: "2026-12-21T00:00:00.123456Z", claims: [] };
+  f.session.uploadRecoveryService = {
+    listExpired: async (input) => {
+      f.events.push("upload-report");
+      assert.deepEqual(input, { projectId, limit: 50 });
+      return report;
+    },
+  };
+  assert.equal(await runProvisioningCli(uploadReportArgs, f.io, f.connect), 0);
+  assert.deepEqual(f.events, ["connect", "verify", "upload-report", "close"]);
+  assert.equal(f.questions(), 0);
+  assert.deepEqual(JSON.parse(f.output.at(-1)!), report);
+});
+
+it("rejects a malformed upload cursor before connecting and sanitizes database errors", async () => {
+  const malformed = fixture();
+  assert.equal(await runProvisioningCli([...uploadReportArgs, "--cursor", "!private"], malformed.io, malformed.connect), 1);
+  assert.deepEqual(malformed.events, []);
+  assert.doesNotMatch(malformed.errors.join(), /private/);
+  const f = fixture();
+  f.session.uploadRecoveryService = {
+    listExpired: async () => { throw new Error("private PostgreSQL password"); },
+  };
+  assert.equal(await runProvisioningCli(uploadReportArgs, f.io, f.connect), 1);
+  assert.deepEqual(f.events, ["connect", "verify", "close"]);
+  assert.doesNotMatch([...f.output, ...f.errors].join(), /private PostgreSQL password/);
+  assert.match(f.errors.join(), /Internal details have been suppressed/);
+});
+
+it("reports upload listing timeouts without exposing PostgreSQL error details", async () => {
+  for (const error of [
+    Object.assign(new Error("statement timeout for private SQL"), { code: "57014" }),
+    new Error("Query read timeout"),
+  ]) {
+    const f = fixture();
+    f.session.uploadRecoveryService = { listExpired: async () => { throw error; } };
+    assert.equal(await runProvisioningCli(uploadReportArgs, f.io, f.connect), 1);
+    assert.deepEqual(f.events, ["connect", "verify", "close"]);
+    assert.deepEqual(f.errors, ["The expired upload report timed out. Try again."]);
+  }
+});
 
 it("requires an explicit target and rejects unknown, duplicate, ambiguous, or invalid options", () => {
   for (const args of [

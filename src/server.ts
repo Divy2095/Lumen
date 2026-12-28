@@ -64,6 +64,7 @@ async function start(): Promise<void> {
   try {
     await app.listen({ port, host });
   } catch (err) {
+    await app.close().catch(() => {});
     app.log.error(err);
     process.exit(1);
   }

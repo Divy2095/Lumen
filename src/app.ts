@@ -11,25 +11,35 @@ import clerkAuthPlugin, {
 } from "./modules/auth/clerk.service.js";
 import { browserProjectRoutes } from "./modules/browser/browser-project.route.js";
 import { browserMediaRoutes } from "./modules/browser/browser-media.route.js";
+import { dashboardRoutes } from "./modules/browser/dashboard.route.js";
 import { getCorsConfig } from "./config/cors.js";
 import { healthRoutes } from "./modules/health/health.route.js";
 import { mediaRoutes } from "./modules/media/media.route.js";
+import {
+  browserMediaRouteStorageOptions,
+  createStorageRuntime,
+  mediaRouteStorageOptions,
+  type StorageRuntime,
+} from "./shared/storage/storage-runtime.js";
 
 export interface BuildAppOptions extends FastifyServerOptions {
   skipDatabase?: boolean;
   /** In-process verification service injection for deterministic tests, never request-controlled. */
   clerkService?: ClerkService | null;
+  /** Optional caller-owned storage runtime override for deterministic tests; defaults to environment selection. */
+  storageRuntime?: StorageRuntime;
 }
 
 export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
-  const { skipDatabase, clerkService, ...fastifyOpts } = opts;
+  const { skipDatabase, clerkService, storageRuntime: providedStorageRuntime, ...fastifyOpts } = opts;
   const app = Fastify(fastifyOpts);
 
   const corsConfig = getCorsConfig();
   app.register(cors, {
     origin: [...corsConfig.allowedOrigins],
-    methods: ["GET", "POST", "PUT"],
-    allowedHeaders: ["Authorization", "Content-Type"],
+    methods: ["GET", "POST", "PUT", "PATCH"],
+    allowedHeaders: ["Authorization", "Content-Type", "Range"],
+    exposedHeaders: ["Accept-Ranges", "Content-Range"],
     credentials: false,
     maxAge: 600,
   });
@@ -88,11 +98,31 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
   });
 
   if (!skipDatabase) {
-    app.register(databasePlugin);
-    app.register(authenticatePlugin);
-    app.register(mediaRoutes);
-    app.register(browserProjectRoutes);
-    app.register(browserMediaRoutes);
+    const storageRuntime = providedStorageRuntime ?? createStorageRuntime();
+    const ownsStorageRuntime = providedStorageRuntime === undefined;
+    try {
+      if (ownsStorageRuntime) {
+        app.addHook("onClose", async () => {
+          storageRuntime.close();
+        });
+      }
+      app.register(databasePlugin);
+      app.register(authenticatePlugin);
+      app.register(mediaRoutes, mediaRouteStorageOptions(storageRuntime));
+      app.register(browserProjectRoutes);
+      app.register(
+        browserMediaRoutes,
+        browserMediaRouteStorageOptions(storageRuntime),
+      );
+      app.register(dashboardRoutes, {
+        target: { database: process.env.PGDATABASE ?? "lumen", role: process.env.PGUSER ?? "lumen" },
+      });
+    } catch (err) {
+      if (ownsStorageRuntime) {
+        storageRuntime.close();
+      }
+      throw err;
+    }
   }
 
   app.register(healthRoutes);

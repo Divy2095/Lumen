@@ -1,45 +1,45 @@
 import type { FastifyPluginAsync } from "fastify";
 import { pipeline } from "node:stream/promises";
-import { createReadStream } from "node:fs";
 import { MediaService } from "./media.service.js";
 import { UploadNotCommittedError } from "./media.types.js";
 import { Mp4StreamInspector } from "./mp4-validator.js";
+import {
+  createLocalOriginalUploadPublisher,
+  createSha256Transform,
+  verifyLocalTempUploadFile,
+  verifyOriginalWithIntent,
+  type ClaimedUploadIntent,
+  type OriginalUploadPublisher,
+} from "./upload-publication.js";
 import { defaultStorageService } from "../../shared/storage/local-storage.service.js";
+import type { ObjectStorageReader } from "../../shared/storage/object-reader.js";
 import { getStorageConfig } from "../../config/storage.js";
 import { InvalidTranscodingConfigError } from "./transcoding-profiles.js";
 import { registrationBodySchema } from "./media.schema.js";
+import {
+  deliverRenditionFile,
+  deliverThumbnailFile,
+} from "./rendition-delivery.js";
 
-export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
+export interface MediaRoutesOptions {
+  originalPublisher?: OriginalUploadPublisher;
+  objectReader?: ObjectStorageReader;
+  publicationTimeoutMs?: number;
+}
+
+export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
+  fastify,
+  options,
+) => {
   const mediaService = new MediaService(fastify.db);
+  const originalPublisher =
+    options.originalPublisher ??
+    createLocalOriginalUploadPublisher(defaultStorageService);
 
-  await defaultStorageService.init();
-
-  // Startup lifecycle: perform safe one-time stale temporary-file cleanup
   try {
-    const config = getStorageConfig();
-    const cleanupResult = await defaultStorageService.cleanupStaleTempFiles(
-      config.uploadTokenTtlSeconds * 1000 * 2, // 2 hours threshold
-      (assetId) => mediaService.isAssetActivelyUploading(assetId),
-    );
-
-    if (cleanupResult.deleted > 0) {
-      fastify.log.info(
-        { deletedCount: cleanupResult.deleted },
-        "Cleaned up stale temporary upload files during startup",
-      );
-    }
-    if (cleanupResult.errors > 0) {
-      fastify.log.warn(
-        { errorCount: cleanupResult.errors },
-        "Encountered errors while cleaning up some stale temporary files during startup",
-      );
-    }
-  } catch (cleanupErr: any) {
-    // Non-critical startup cleanup failure: log clearly without preventing startup
-    fastify.log.warn(
-      { err: cleanupErr?.message },
-      "Non-critical error during startup stale temporary-file cleanup",
-    );
+    await defaultStorageService.init();
+  } catch {
+    throw new Error("Unable to initialize local media storage");
   }
 
   // POST /v1/media (Register media asset upload intent)
@@ -188,6 +188,7 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
       assetId,
       rawUploadToken,
       storageConfig.maxUploadDurationMs,
+      options.publicationTimeoutMs,
     );
     if (!claimResult.claimed) {
       switch (claimResult.reason) {
@@ -220,14 +221,26 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
 
     // 6. Prepare temporary file stream and lifecycle trackers
     const tempFileName = `${asset.id}.${asset.claimId}.upload.tmp`;
-    const finalFilePath = defaultStorageService.resolvePath(asset.storageKey);
     const { writeStream, tempFilePath } =
       defaultStorageService.createTempWriteStream(tempFileName);
     const inspector = new Mp4StreamInspector(asset.fileSizeBytes);
+    const hashTransform = createSha256Transform();
 
-    let fileRenamedToFinal = false;
+    let tempFileConsumed = false;
+    let tempCleanupDone = false;
+    let publishedByThisAttempt = false;
     let ownsTempFile = false;
     writeStream.once("open", () => { ownsTempFile = true; });
+    const cleanupTempFile = async () => {
+      if (ownsTempFile && !tempFileConsumed && !tempCleanupDone) {
+        tempCleanupDone = true;
+        await defaultStorageService.unlinkFile(tempFilePath);
+      }
+    };
+    const sendResponse = async (status: number, body: unknown) => {
+      await cleanupTempFile();
+      return reply.status(status).send(body);
+    };
     let uploadSucceeded = false;
     let timedOut = false;
     let durationTimer: NodeJS.Timeout | null = null;
@@ -299,7 +312,7 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
 
     try {
       try {
-        await pipeline(request.raw, inspector, writeStream);
+        await pipeline(request.raw, inspector, hashTransform, writeStream);
       } finally {
         if (durationTimer) clearTimeout(durationTimer);
         if (inactivityTimer) clearTimeout(inactivityTimer);
@@ -321,40 +334,152 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         throw mismatchErr;
       }
 
-      // Finalize PostgreSQL state (uploading -> ready)
-      try {
-        const publicAsset = await mediaService.finalizeUpload(
-          asset.id,
-          receivedBytes,
-          {
-            id: asset.claimId,
-            publish: async () => {
-              await defaultStorageService.commitFile(tempFilePath, asset.storageKey);
-              fileRenamedToFinal = true;
-            },
-          },
+      const expectedSha256 = hashTransform.getDigest();
+      const tempVerification = await verifyLocalTempUploadFile(
+        defaultStorageService,
+        tempFilePath,
+        asset.fileSizeBytes,
+        expectedSha256,
+      );
+      if (tempVerification.status !== "matched") {
+        throw new Error(
+          `Temporary upload verification failed (${tempVerification.status})`,
         );
+      }
+
+      const intent: ClaimedUploadIntent = {
+        assetId: asset.id,
+        projectId: asset.projectId,
+        claimId: asset.claimId,
+        storageKey: asset.storageKey,
+        fileSizeBytes: asset.fileSizeBytes,
+        expectedSha256,
+      };
+
+      // 7. Persist write-once expected SHA-256 bound to claim/key/size before publication.
+      let intentConfirmed = false;
+      try {
+        const recorded = await mediaService.recordUploadExpectedSha256(intent);
+        if (!recorded.recorded) {
+          fastify.log.warn(
+            { assetId: asset.id, claimId: asset.claimId },
+            "Expected upload checksum intent was rejected; skipping publication",
+          );
+          return sendResponse(500, {
+            error: "internal_error",
+            message: "An internal error occurred during upload finalization",
+          });
+        }
+        intentConfirmed = true;
+      } catch (intentErr: any) {
+        fastify.log.warn(
+          { assetId: asset.id, claimId: asset.claimId, err: intentErr?.message },
+          "Expected upload checksum intent outcome uncertain; checking persisted state",
+        );
+        try {
+          const persisted = await mediaService.getClaimedUploadIntent(
+            intent.projectId,
+            intent.assetId,
+            intent.claimId,
+          );
+          if (
+            persisted.kind === "uploading" &&
+            persisted.claimActive &&
+            persisted.intent.storageKey === intent.storageKey &&
+            persisted.intent.fileSizeBytes === intent.fileSizeBytes &&
+            persisted.intent.expectedSha256 === intent.expectedSha256
+          ) {
+            intentConfirmed = true;
+          }
+        } catch (readErr: any) {
+          fastify.log.error(
+            { assetId: asset.id, claimId: asset.claimId, err: readErr?.message },
+            "Unable to confirm persisted upload checksum intent; skipping publication",
+          );
+        }
+      }
+
+      if (!intentConfirmed) {
+        return sendResponse(500, {
+          error: "internal_error",
+          message: "An internal error occurred during upload finalization",
+        });
+      }
+
+      // 8. Publish create-only immutable object OUTSIDE any PostgreSQL transaction/lock.
+      try {
+        const published = await originalPublisher.publishOriginal(
+          tempFilePath,
+          intent,
+        );
+        tempFileConsumed = published.tempFileConsumed;
+        publishedByThisAttempt = true;
+      } catch (publishErr: any) {
+        fastify.log.warn(
+          { assetId: asset.id, claimId: asset.claimId, err: publishErr?.message },
+          "Upload publication did not return cleanly; verifying destination object",
+        );
+        const destinationVerification = await verifyOriginalWithIntent(
+          originalPublisher,
+          intent,
+        );
+        if (destinationVerification.status !== "matched") {
+          fastify.log.error(
+            {
+              assetId: asset.id,
+              claimId: asset.claimId,
+              verification: destinationVerification.status,
+              reason:
+                "reason" in destinationVerification
+                  ? destinationVerification.reason
+                  : undefined,
+            },
+            "Upload publication unverified; retaining any existing object without finalization",
+          );
+          return sendResponse(500, {
+            error: "internal_error",
+            message: "An internal error occurred during upload finalization",
+          });
+        }
+        // Safe adoption path: verified object matches persisted intent; do not delete on error.
+      }
+
+      // 9. Finalize PostgreSQL state (uploading -> ready) with a short fenced transaction.
+      try {
+        const publicAsset = await mediaService.finalizeClaimedUpload(intent);
         uploadSucceeded = true;
         fastify.log.info(
           { assetId: asset.id, bytes: receivedBytes },
           "Media asset upload finalized successfully",
         );
-        return reply.status(200).send(publicAsset);
+        return sendResponse(200, publicAsset);
       } catch (finalizeErr: any) {
         fastify.log.error(
-          { assetId: asset.id, err: finalizeErr?.message },
-          "Exception during PostgreSQL finalization after filesystem commit",
+          { assetId: asset.id, claimId: asset.claimId, err: finalizeErr?.message },
+          "Exception during PostgreSQL finalization after publication",
         );
 
-        // Reserve a terminal failure before removing the original from this upload.
-        // An ambiguous COMMIT must never authorize removal.
+        // Reserve a terminal failure before removing only an object published by this attempt.
+        // Ambiguous COMMIT outcomes and adopted/unowned objects must never be deleted.
         if (finalizeErr instanceof UploadNotCommittedError) {
           try {
             if (await mediaService.markUploadFailed(asset.id, asset.claimId)) {
-              if (fileRenamedToFinal && !(await defaultStorageService.unlinkFile(finalFilePath))) {
-                fastify.log.warn({ assetId: asset.id }, "Failed to remove unpublished original");
+              if (publishedByThisAttempt) {
+                if (!originalPublisher.removeUncommittedOriginal) {
+                  fastify.log.warn(
+                    { assetId: asset.id, storageKey: asset.storageKey },
+                    "Adapter does not perform rollback deletion; retaining uncommitted original",
+                  );
+                } else if (
+                  !(await originalPublisher.removeUncommittedOriginal(intent))
+                ) {
+                  fastify.log.warn(
+                    { assetId: asset.id, storageKey: asset.storageKey },
+                    "Failed to remove unpublished original",
+                  );
+                }
               }
-              return reply.status(500).send({
+              return sendResponse(500, {
                 error: "internal_error",
                 message: "An internal error occurred during upload finalization",
               });
@@ -376,21 +501,22 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         }
 
         if (confirmedStatus === "ready") {
-          // DB confirmed ready
-          uploadSucceeded = true;
           const publicAsset = await mediaService.getMediaAsset(
             asset.projectId,
             asset.id,
           );
-          return reply.status(200).send(publicAsset);
+          if (publicAsset) {
+            uploadSucceeded = true;
+            return sendResponse(200, publicAsset);
+          }
         }
 
         fastify.log.error(
-          { assetId: asset.id, finalFilePath },
+          { assetId: asset.id, storageKey: asset.storageKey },
           "Upload finalization not confirmed; preserving any published original",
         );
 
-        return reply.status(500).send({
+        return sendResponse(500, {
           error: "internal_error",
           message: "An internal error occurred during upload finalization",
         });
@@ -416,14 +542,14 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       if (err?.code === "ERR_INVALID_CONTAINER") {
-        return reply.status(400).send({
+        return sendResponse(400, {
           error: "invalid_media_container",
           message: err.message,
         });
       }
 
       if (err?.code === "ERR_PAYLOAD_TOO_LARGE") {
-        return reply.status(413).send({
+        return sendResponse(413, {
           error: "payload_too_large",
           message: err.message,
         });
@@ -433,14 +559,14 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         err?.code === "ERR_STREAM_TIMEOUT" ||
         err?.code === "ERR_UPLOAD_DURATION_EXCEEDED"
       ) {
-        return reply.status(408).send({
+        return sendResponse(408, {
           error: "upload_timeout",
           message: err.message,
         });
       }
 
       if (err?.code === "ERR_STREAM_BYTE_MISMATCH") {
-        return reply.status(400).send({
+        return sendResponse(400, {
           error: "stream_byte_mismatch",
           message: err.message,
         });
@@ -452,13 +578,13 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         err?.name === "AbortError" ||
         err?.code === "ECONNRESET"
       ) {
-        return reply.status(400).send({
+        return sendResponse(400, {
           error: "client_disconnected",
           message: "Client disconnected before upload completed",
         });
       }
 
-      return reply.status(500).send({
+      return sendResponse(500, {
         error: "internal_error",
         message: "An internal error occurred during media ingestion",
       });
@@ -470,10 +596,8 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
       writeStream.off("error", teardownStream);
       request.raw.off("error", teardownStream);
 
-      // Only unlink temp file if upload did not succeed and temp file wasn't renamed
-      if (ownsTempFile && !uploadSucceeded && !fileRenamedToFinal) {
-        await defaultStorageService.unlinkFile(tempFilePath);
-      }
+      // Remove our exclusive temp file whenever it was not consumed by publication.
+      await cleanupTempFile();
     }
   });
 
@@ -517,27 +641,21 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         });
       }
 
-      const filePath = defaultStorageService.resolvePath(thumbnail.storageKey);
-      const exists = await defaultStorageService.fileExists(filePath);
-      if (!exists) {
-        return reply.status(404).send({
-          error: "thumbnail_not_found",
-          message: "Thumbnail file is missing from storage",
-        });
-      }
-
-      const stream = createReadStream(filePath);
-      stream.on("error", (err) => {
-        request.log.error(
-          { err },
-          "Streaming error occurred while reading thumbnail file",
-        );
+      return deliverThumbnailFile({
+        request,
+        reply,
+        storage: defaultStorageService,
+        objectReader: options.objectReader,
+        storageKey: thumbnail.storageKey,
+        mimeType: thumbnail.mimeType,
+        fileSizeBytes: thumbnail.fileSizeBytes,
+        cacheControl: "private, max-age=86400",
+        unavailable: () =>
+          reply.status(404).send({
+            error: "thumbnail_not_found",
+            message: "Thumbnail file is missing from storage",
+          }),
       });
-      return reply
-        .type(thumbnail.mimeType)
-        .header("Content-Length", thumbnail.fileSizeBytes)
-        .header("Cache-Control", "private, max-age=86400")
-        .send(stream);
     },
   );
 
@@ -608,28 +726,21 @@ export const mediaRoutes: FastifyPluginAsync = async (fastify) => {
         });
       }
 
-      // Ready: resolve storage path and check file existence
-      const filePath = defaultStorageService.resolvePath(rendition.storageKey!);
-      const exists = await defaultStorageService.fileExists(filePath);
-      if (!exists) {
-        return reply.status(404).send({
-          error: "rendition_not_found",
-          message: "Rendition file is missing from storage",
-        });
-      }
-
-      const stream = createReadStream(filePath);
-      stream.on("error", (err) => {
-        request.log.error(
-          { err },
-          "Streaming error occurred while reading rendition file",
-        );
+      // Ready: validate file handle and stream full or single byte-range MP4
+      return deliverRenditionFile({
+        request,
+        reply,
+        storage: defaultStorageService,
+        objectReader: options.objectReader,
+        storageKey: rendition.storageKey,
+        mimeType: rendition.mimeType,
+        fileSizeBytes: rendition.fileSizeBytes,
+        unavailable: () =>
+          reply.status(404).send({
+            error: "rendition_not_found",
+            message: "Rendition file is missing from storage",
+          }),
       });
-
-      return reply
-        .type(rendition.mimeType!)
-        .header("Content-Length", rendition.fileSizeBytes!)
-        .send(stream);
     },
   );
 };

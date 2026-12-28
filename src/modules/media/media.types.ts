@@ -3,6 +3,7 @@ import type {
   SkippedProfile,
   TranscodingProfileName,
 } from "./transcoding-profiles.js";
+import type { AssetOutputStatus } from "./output-status.js";
 
 export interface RegisterMediaInput {
   original_filename: string;
@@ -71,6 +72,7 @@ export interface MediaAssetPublic {
   transcoding_config?: TranscodingConfig | null | undefined;
   transcoding?: TranscodingStatusInfo | undefined;
   skipped_profiles?: SkippedProfile[] | undefined;
+  output_status?: AssetOutputStatus;
 }
 
 export interface UploadAsset {

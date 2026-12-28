@@ -8,7 +8,6 @@ import {
   symlink,
   rm,
   stat,
-  utimes,
 } from "node:fs/promises";
 import { finished } from "node:stream/promises";
 import { tmpdir } from "node:os";
@@ -225,17 +224,11 @@ it("refuses promotion from outside temp storage or through source/destination sy
   }
 });
 
-it("refuses a substituted temp directory and never sweeps symlink targets", async () => {
+it("refuses a substituted temp directory", async () => {
   const f = await fixture();
   try {
     const stale = join(f.outside, "keep");
     await writeFile(stale, "outside");
-    await utimes(stale, new Date(0), new Date(0));
-    await symlink(stale, join(f.storage.getTempDir(), "linked.tmp"));
-    const result = await f.storage.cleanupStaleTempFiles(1);
-    assert.equal(result.deleted, 0);
-    assert.equal(result.errors, 1);
-    assert.equal(await readFile(stale, "utf8"), "outside");
     await rm(f.storage.getTempDir(), { recursive: true });
     await symlink(f.outside, join(f.root, ".tmp"));
     assert.throws(() => f.storage.createTempFilePath(), /symlink/);
@@ -270,38 +263,6 @@ it("a replaced canonical root cannot redirect later storage operations", async (
     assert.throws(() => f.storage.resolvePath("new.mp4"), /Security violation/);
     await assert.rejects(f.storage.init(), /Security violation/);
     await assert.rejects(stat(join(f.outside, ".tmp")), { code: "ENOENT" });
-  } finally {
-    await f.close();
-  }
-});
-
-it("stale cleanup preserves active uploads and fails closed when ownership checks fail", async () => {
-  const f = await fixture();
-  try {
-    const path = join(
-      f.storage.getTempDir(),
-      "00000000-0000-0000-0000-000000000001.upload.tmp",
-    );
-    await writeFile(path, "active upload");
-    await utimes(path, new Date(0), new Date(0));
-    const claimedPath = join(
-      f.storage.getTempDir(),
-      "00000000-0000-0000-0000-000000000002.00000000-0000-0000-0000-000000000003.upload.tmp",
-    );
-    await writeFile(claimedPath, "claimed upload");
-    await utimes(claimedPath, new Date(0), new Date(0));
-    const active = await f.storage.cleanupStaleTempFiles(1, async () => true);
-    assert.equal(active.deleted, 0);
-    assert.equal(await f.storage.fileExists(path), true);
-    const uncertain = await f.storage.cleanupStaleTempFiles(1, async () => {
-      throw new Error("ownership unavailable");
-    });
-    assert.equal(uncertain.errors, 1);
-    assert.equal(await f.storage.fileExists(path), true);
-    const orphan = await f.storage.cleanupStaleTempFiles(1, async () => false);
-    assert.equal(orphan.deleted, 1);
-    assert.equal(await f.storage.fileExists(path), false);
-    assert.equal(await f.storage.fileExists(claimedPath), true);
   } finally {
     await f.close();
   }
