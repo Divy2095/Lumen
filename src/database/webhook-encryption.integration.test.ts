@@ -49,7 +49,7 @@ async function endpoint(
   );
   return id;
 }
-it("fresh guarded migrations include 001 through 005 and both encryption identifiers", async () => {
+it("fresh guarded migrations include 001 through 007 and both encryption identifiers", async () => {
   await transaction(async (c) => {
     const names = (
       await c.query("SELECT name FROM pgmigrations ORDER BY id")
@@ -60,6 +60,8 @@ it("fresh guarded migrations include 001 through 005 and both encryption identif
       "003_webhook_contract",
       "004_webhook_encryption_key_metadata",
       "005_upload_claims",
+      "006_optional_account_email",
+      "007_upload_expected_checksum",
     ]);
     const columns = (
       await c.query(

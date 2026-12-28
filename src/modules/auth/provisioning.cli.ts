@@ -12,12 +12,24 @@ import {
   type SelectedKey,
   type RotateKeyInput,
 } from "./provisioning.service.js";
+import {
+  parseExpiredUploadSelection,
+  type ExpiredUploadSelection,
+  type UploadRecoveryService,
+} from "../media/upload-recovery.service.js";
+import {
+  parseUploadExpirationSelection,
+  type UploadExpirationSelection,
+  type UploadExpirationService,
+} from "../media/upload-expiration.service.js";
 
 export const provisioningUsage = `Usage: npm run provision -- <command> --database <database> --role <role> [options]
   project:create --name <name> (--email <ownership-email> | --account-id <uuid>)
   project:list
   key:issue --project-id <uuid> --name <name> [--expires-at <UTC timestamp> | --no-expiry]
   key:list --project-id <uuid>
+  upload:expired:list --project-id <uuid> [--limit <1-200>] [--cursor <cursor>]
+  upload:expire --project-id <uuid> --claim <asset-uuid>:<claim-uuid> [--claim <pair> ...] [--dry-run]
   key:revoke --project-id <uuid> --key-id <uuid>
   key:rotate --project-id <uuid> --key-id <uuid> --name <name> [--expires-at <UTC timestamp> | --no-expiry]
   identity:link --account-id <uuid> --provider clerk --subject <clerk-user-id>
@@ -36,6 +48,8 @@ type Command =
   | { command: "project:list"; target: DatabaseTarget }
   | { command: "key:issue"; target: DatabaseTarget; input: IssueKeyInput }
   | { command: "key:list"; target: DatabaseTarget; projectId: string }
+  | { command: "upload:expired:list"; target: DatabaseTarget; input: ExpiredUploadSelection }
+  | { command: "upload:expire"; target: DatabaseTarget; input: UploadExpirationSelection; dryRun: boolean }
   | { command: "key:revoke"; target: DatabaseTarget; input: SelectedKey }
   | { command: "key:rotate"; target: DatabaseTarget; input: RotateKeyInput }
   | {
@@ -47,7 +61,11 @@ type Command =
 export function parseProvisioningArgs(args: string[]): Command {
   const command = args[0];
   const allowed =
-    command === "project:create"
+    command === "upload:expired:list"
+      ? ["project-id", "limit", "cursor"]
+      : command === "upload:expire"
+      ? ["project-id", "claim", "dry-run"]
+      : command === "project:create"
       ? ["name", "email", "account-id"]
       : command === "key:issue"
         ? ["project-id", "name", "expires-at", "no-expiry"]
@@ -64,6 +82,7 @@ export function parseProvisioningArgs(args: string[]): Command {
                   : null;
   if (!allowed) throw new ProvisioningError("INVALID_ARGUMENTS");
   const options = new Map<string, string>();
+  const claims: string[] = [];
   for (let i = 1; i < args.length; i++) {
     const option = args[i]?.slice(2);
     if (
@@ -74,12 +93,13 @@ export function parseProvisioningArgs(args: string[]): Command {
     ) {
       throw new ProvisioningError("INVALID_ARGUMENTS");
     }
-    if (option === "no-expiry") options.set(option, "true");
+    if (option === "no-expiry" || option === "dry-run") options.set(option, "true");
     else {
       const value = args[++i];
       if (!value || value.startsWith("--"))
         throw new ProvisioningError("INVALID_ARGUMENTS");
-      options.set(option, value);
+      if (option === "claim") claims.push(value);
+      else options.set(option, value);
     }
   }
   const database = options.get("database");
@@ -92,6 +112,21 @@ export function parseProvisioningArgs(args: string[]): Command {
     throw new ProvisioningError("EXPLICIT_DATABASE_TARGET_REQUIRED");
   }
   const target = { database, role };
+  if (command === "upload:expire") {
+    return {
+      command,
+      target,
+      input: parseUploadExpirationSelection(options.get("project-id") ?? "", claims),
+      dryRun: options.has("dry-run"),
+    };
+  }
+  if (command === "upload:expired:list") {
+    return {
+      command,
+      target,
+      input: parseExpiredUploadSelection(options.get("project-id") ?? "", options.get("limit"), options.get("cursor")),
+    };
+  }
   if (command === "identity:link") {
     const provider = options.get("provider");
     if (provider !== "clerk")
@@ -158,6 +193,8 @@ export interface ProvisioningIO {
   reveal(secret: string, label?: string): Promise<void>;
 }
 export interface ProvisioningSession {
+  uploadRecoveryService?: Pick<UploadRecoveryService, "listExpired">;
+  uploadExpirationService?: Pick<UploadExpirationService, "preview" | "expire">;
   service: Pick<
     ProvisioningService,
     | "verifyTarget"
@@ -180,6 +217,14 @@ const messages: Record<string, string> = {
   EXPLICIT_DATABASE_TARGET_REQUIRED:
     "Explicit --database and --role identifiers are required.",
   INVALID_UUID: "A valid UUID is required.",
+  INVALID_UPLOAD_REPORT_LIMIT: "Choose an upload report limit between 1 and 200.",
+  INVALID_UPLOAD_REPORT_CURSOR: "Use a valid cursor for the selected project.",
+  UPLOAD_REPORT_TIMEOUT: "The expired upload report timed out. Try again.",
+  INVALID_UPLOAD_EXPIRATION_BATCH: "Select between 1 and 20 upload claims.",
+  INVALID_UPLOAD_CLAIM_PAIR: "Use --claim <asset-uuid>:<claim-uuid> for each selected claim.",
+  DUPLICATE_UPLOAD_ASSET: "Each asset may be selected only once per batch.",
+  UPLOAD_EXPIRATION_DELIVERY_FAILED:
+    "Upload expiration results could not be displayed. Inspect the selected claims before repeating the command.",
   INVALID_NAME:
     "Names must contain 1–100 characters without surrounding whitespace or control characters.",
   INVALID_EMAIL:
@@ -226,6 +271,7 @@ export async function runProvisioningCli(
   connect: (target: DatabaseTarget) => Promise<ProvisioningSession>,
 ): Promise<number> {
   let session: ProvisioningSession | undefined;
+  let listingUploads = false;
   let persistedKeyId: string | undefined;
   let predecessorId: string | undefined;
   let revokedKey: SelectedKey | undefined;
@@ -239,9 +285,12 @@ export async function runProvisioningCli(
       return 0;
     }
     const command = parseProvisioningArgs(args);
+    listingUploads = command.command === "upload:expired:list";
     if (
       command.command !== "project:list" &&
       command.command !== "key:list" &&
+      command.command !== "upload:expired:list" &&
+      !(command.command === "upload:expire" && command.dryRun) &&
       !io.interactive()
     )
       throw new ProvisioningError("INTERACTIVE_TERMINAL_REQUIRED");
@@ -259,6 +308,43 @@ export async function runProvisioningCli(
         JSON.stringify(await session.service.listKeys(command.projectId)),
       );
       return 0;
+    }
+    if (command.command === "upload:expired:list") {
+      if (!session.uploadRecoveryService) throw new Error("Upload reporting session unavailable");
+      await io.write(JSON.stringify(await session.uploadRecoveryService.listExpired(command.input)));
+      return 0;
+    }
+    if (command.command === "upload:expire") {
+      const expiration = session.uploadExpirationService;
+      if (!expiration) throw new Error("Upload expiration session unavailable");
+      const { projectId, claims } = command.input;
+      if (!command.dryRun) {
+        await io.write(`Selected upload claims: ${JSON.stringify(command.input)}`);
+        const pairs = claims.map(({ asset_id, claim_id }) => `${asset_id}:${claim_id}`);
+        const phrase = [
+          command.command, command.target.database, command.target.role, projectId, ...pairs,
+        ].join(" ");
+        if (await io.question(`Type ${JSON.stringify(phrase)} to confirm upload expiration: `) !== phrase) {
+          throw new ProvisioningError("CONFIRMATION_CANCELLED");
+        }
+        if (!io.interactive()) throw new ProvisioningError("INTERACTIVE_TERMINAL_REQUIRED");
+      }
+      const results = command.dryRun
+        ? await expiration.preview(command.input)
+        : await expiration.expire(command.input);
+      try {
+        await io.write(JSON.stringify({
+          mode: command.dryRun ? "preview" : "apply",
+          projectId,
+          results: results.map(({ asset_id, claim_id, outcome, operation_id }) => ({
+            asset_id, claim_id, outcome, operation_id,
+          })),
+        }));
+      } catch (error) {
+        if (command.dryRun) throw error;
+        throw new ProvisioningError("UPLOAD_EXPIRATION_DELIVERY_FAILED");
+      }
+      return command.dryRun || results.every(({ outcome }) => outcome === "expired") ? 0 : 1;
     }
     if (command.command === "identity:link") {
       const { accountId, provider, subject } = command.input;
@@ -361,6 +447,8 @@ export async function runProvisioningCli(
     return 0;
   } catch (error) {
     const known = error instanceof ProvisioningError;
+    const reportTimedOut = listingUploads && error instanceof Error &&
+      (("code" in error && error.code === "57014") || error.message === "Query read timeout");
     const code = persistedKeyId
       ? "SECRET_DELIVERY_FAILED"
       : revokedKey
@@ -371,7 +459,9 @@ export async function runProvisioningCli(
             ? "RESULT_DELIVERY_FAILED"
             : known
               ? error.code
-              : "DATABASE_OPERATION_FAILED";
+              : reportTimedOut
+                ? "UPLOAD_REPORT_TIMEOUT"
+                : "DATABASE_OPERATION_FAILED";
     io.error(
       messages[code] ??
         "Provisioning failed. Internal details have been suppressed.",

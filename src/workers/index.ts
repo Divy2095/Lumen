@@ -2,26 +2,61 @@ import { createMediaWorker, defaultWorkerLogger } from "./worker.js";
 import { MEDIA_PROCESSING_QUEUE } from "./queue.js";
 import { getRedisConfig } from "../config/redis.js";
 import { createDatabasePool } from "../database/pool.js";
+import {
+  createStorageRuntime,
+  workerStorageOptions,
+} from "../shared/storage/storage-runtime.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10000;
 
 async function startWorker(): Promise<void> {
-  const redisConfig = getRedisConfig();
   const logger = defaultWorkerLogger;
+  let redisConfig: ReturnType<typeof getRedisConfig>;
+  let storageRuntime: ReturnType<typeof createStorageRuntime>;
+  try {
+    redisConfig = getRedisConfig();
+    storageRuntime = createStorageRuntime();
+  } catch (err) {
+    logger.error({ err }, "Invalid worker configuration");
+    process.exit(1);
+  }
 
   logger.info(
     {
       queue: MEDIA_PROCESSING_QUEUE,
       redisHost: redisConfig.host,
       redisPort: redisConfig.port,
+      storageBackend: storageRuntime.backend,
+      ...(storageRuntime.backend === "s3"
+        ? { concurrency: storageRuntime.workerConcurrency }
+        : {}),
       pid: process.pid,
     },
     "Starting Lumen media processing worker",
   );
 
-  const db = createDatabasePool();
-  const worker = createMediaWorker({ db });
+  let db: ReturnType<typeof createDatabasePool> | undefined;
+  let worker: ReturnType<typeof createMediaWorker> | undefined;
+  try {
+    db = createDatabasePool();
+    worker = createMediaWorker({
+      db,
+      ...workerStorageOptions(storageRuntime),
+    });
+  } catch (err) {
+    logger.error({ err }, "Failed to start Lumen media processing worker");
+    await worker?.close().catch(() => {});
+    await db?.end().catch(() => {});
+    try {
+      storageRuntime.close();
+    } catch {
+      // Best-effort SDK client cleanup on startup failure.
+    }
+    process.exit(1);
+  }
 
+  const activeDb = db;
+  const activeWorker = worker;
   let isShuttingDown = false;
 
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
@@ -47,20 +82,33 @@ async function startWorker(): Promise<void> {
     }, SHUTDOWN_TIMEOUT_MS);
     forceShutdownTimer.unref();
 
+    let exitCode = 0;
     try {
-      await worker.close();
-      await db.end();
-      clearTimeout(forceShutdownTimer);
+      await activeWorker.close();
+    } catch (err) {
+      exitCode = 1;
+      logger.error({ err }, "Error closing media processing worker");
+    }
+    try {
+      await activeDb.end();
+    } catch (err) {
+      exitCode = 1;
+      logger.error({ err }, "Error closing database pool");
+    }
+    try {
+      storageRuntime.close();
+    } catch (err) {
+      exitCode = 1;
+      logger.error({ err }, "Error closing storage runtime client");
+    }
+    clearTimeout(forceShutdownTimer);
+    if (exitCode === 0) {
       logger.info(
         {},
-        "Worker gracefully stopped, database pool and Redis connections closed",
+        "Worker gracefully stopped, database pool, Redis, and storage client closed",
       );
-      process.exit(0);
-    } catch (err) {
-      clearTimeout(forceShutdownTimer);
-      logger.error({ err }, "Error during worker graceful shutdown");
-      process.exit(1);
     }
+    process.exit(exitCode);
   };
 
   const signals: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM"];
@@ -70,7 +118,7 @@ async function startWorker(): Promise<void> {
     });
   }
 
-  worker.on("ready", () => {
+  activeWorker.on("ready", () => {
     logger.info(
       { queue: MEDIA_PROCESSING_QUEUE },
       "Lumen media processing worker is ready and waiting for jobs",

@@ -88,6 +88,13 @@ it(
         upload_url: string;
       };
       assert.ok(asset.upload_token);
+      const statusPath = `${origin}/v1/media/${asset.id}`;
+      const pending = await fetch(statusPath, { headers });
+      assert.equal(pending.status, 200);
+      assert.deepEqual((await pending.json()).output_status, {
+        thumbnail: { state: "pending" },
+        renditions: [{ profile: "360p", state: "pending" }],
+      });
       const uploaded = await fetch(origin + asset.upload_url, {
         method: "PUT",
         headers: {
@@ -116,6 +123,12 @@ it(
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       assert.equal(completed, true);
+      const processed = await fetch(statusPath, { headers });
+      assert.equal(processed.status, 200);
+      assert.deepEqual((await processed.json()).output_status, {
+        thumbnail: { state: "ready", url: `/v1/media/${asset.id}/thumbnail` },
+        renditions: [{ profile: "360p", state: "ready", url: `/v1/media/${asset.id}/renditions/360p` }],
+      });
       const outputs = await db.query(
         "SELECT output_type, width, height, is_current FROM media_outputs WHERE media_asset_id=$1",
         [asset.id],

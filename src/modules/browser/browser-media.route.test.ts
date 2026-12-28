@@ -186,6 +186,14 @@ async function fixture(
           }] : [],
         };
       }
+      if (sql.includes("AS output_jobs")) {
+        const row = assets.get(String(values[0]));
+        return { rows: row?.project_id === values[1] ? [{
+          ...row,
+          output_jobs: jobs.map(job => ({ operation: job.operation, profile: job.parameters.profile ?? null, status: job.status })),
+          current_output_keys: [...outputs.map(output => output.logical_key), ...(options.thumbnail ? ["thumbnail"] : [])],
+        }] : [] };
+      }
       if (sql.includes("FROM processing_jobs pj")) {
         assert.match(sql, /ORDER BY pj\.created_at DESC, pj\.id DESC/);
         assert.match(sql, /pj\.project_id = \$4/);
@@ -736,6 +744,20 @@ it("preserves restricted browser media CORS preflight before authentication", as
         undefined,
       );
     }
+    const rangePreflight = await f.app.inject({
+      method: "OPTIONS",
+      url: renditionUrl,
+      headers: {
+        origin: browserOrigin,
+        "access-control-request-method": "GET",
+        "access-control-request-headers": "authorization,range",
+      },
+    });
+    assert.equal(rangePreflight.statusCode, 204);
+    assert.equal(rangePreflight.headers["access-control-allow-origin"], browserOrigin);
+    assert.match(String(rangePreflight.headers["access-control-allow-headers"]).toLowerCase(), /\brange\b/);
+    assert.doesNotMatch(String(rangePreflight.headers["access-control-allow-headers"]).toLowerCase(), /x-api-key/);
+    assert.equal(rangePreflight.headers["access-control-allow-credentials"], undefined);
     assert.equal(f.calls.length, 0);
   } finally {
     await f.close();
@@ -903,24 +925,92 @@ it("distinguishes unfinished and failed renditions without a current output", as
   }
 });
 
-it("streams the complete current MP4, even after a newer job queues or fails", async () => {
+it("streams full and single byte-range MP4 responses, even after a newer job queues or fails", async () => {
   const f = await fixture();
   try {
     const bytes = await readFile("src/test/fixtures/valid_sample.mp4");
     await writeFile(join(f.directory, "rendition.mp4"), bytes);
     addRendition(f, bytes.length);
-    const headers = { authorization: `Bearer ${await browserToken()}`, range: "bytes=0-1" };
+    const headers = { authorization: `Bearer ${await browserToken()}` };
     for (const status of ["queued", "processing", "failed"]) {
       f.jobs[3] = { id: "4", operation: "transcode", status, parameters: { profile: "360p" } };
-      const response = await f.app.inject({ url: renditionUrl, headers });
-      assert.equal(response.statusCode, 200, response.payload);
-      assert.equal(response.headers["content-type"], "video/mp4");
-      assert.equal(response.headers["content-length"], String(bytes.length));
-      assert.equal(response.headers["cache-control"], "no-store");
-      assert.equal(response.headers["accept-ranges"], undefined);
-      assert.equal(response.headers["content-range"], undefined);
-      assert.deepEqual(response.rawPayload, bytes);
+      const full = await f.app.inject({ url: renditionUrl, headers });
+      assert.equal(full.statusCode, 200, full.payload);
+      assert.equal(full.headers["content-type"], "video/mp4");
+      assert.equal(full.headers["content-length"], String(bytes.length));
+      assert.equal(full.headers["cache-control"], "no-store");
+      assert.equal(full.headers["accept-ranges"], "bytes");
+      assert.equal(full.headers["content-range"], undefined);
+      assert.deepEqual(full.rawPayload, bytes);
+
+      const partial = await f.app.inject({
+        url: renditionUrl,
+        headers: { ...headers, origin: browserOrigin, range: "bytes=0-15" },
+      });
+      assert.equal(partial.statusCode, 206, partial.payload);
+      assert.equal(partial.headers["content-type"], "video/mp4");
+      assert.equal(partial.headers["content-length"], "16");
+      assert.equal(partial.headers["cache-control"], "no-store");
+      assert.equal(partial.headers["accept-ranges"], "bytes");
+      assert.equal(partial.headers["content-range"], `bytes 0-15/${bytes.length}`);
+      assert.equal(partial.headers["access-control-allow-origin"], browserOrigin);
+      assert.match(String(partial.headers["access-control-expose-headers"]).toLowerCase(), /\baccept-ranges\b/);
+      assert.match(String(partial.headers["access-control-expose-headers"]).toLowerCase(), /\bcontent-range\b/);
+      assert.deepEqual(partial.rawPayload, bytes.subarray(0, 16));
     }
+
+    // Open, suffix, unsatisfiable, ignored, If-Range, and HEAD checks
+    const suffix = await f.app.inject({
+      url: renditionUrl,
+      headers: { ...headers, range: "bytes=-32" },
+    });
+    assert.equal(suffix.statusCode, 206);
+    assert.equal(suffix.headers["content-range"], `bytes ${bytes.length - 32}-${bytes.length - 1}/${bytes.length}`);
+    assert.deepEqual(suffix.rawPayload, bytes.subarray(bytes.length - 32));
+
+    const openRange = await f.app.inject({
+      url: renditionUrl,
+      headers: { ...headers, range: `bytes=${bytes.length - 10}-` },
+    });
+    assert.equal(openRange.statusCode, 206);
+    assert.equal(openRange.headers["content-range"], `bytes ${bytes.length - 10}-${bytes.length - 1}/${bytes.length}`);
+    assert.deepEqual(openRange.rawPayload, bytes.subarray(bytes.length - 10));
+
+    for (const range of [`bytes=${bytes.length}-`, "bytes=-0"]) {
+      const unsatisfiable = await f.app.inject({
+        url: renditionUrl,
+        headers: { ...headers, range },
+      });
+      assert.equal(unsatisfiable.statusCode, 416, range);
+      assert.equal(unsatisfiable.headers["accept-ranges"], "bytes");
+      assert.equal(unsatisfiable.headers["content-range"], `bytes */${bytes.length}`);
+      assert.equal(unsatisfiable.json().error, "range_not_satisfiable");
+    }
+
+    for (const extra of [
+      { range: "bytes=0-1, 2-3" },
+      { range: "items=0-3" },
+      { range: "bytes=10-5" },
+      { range: "bytes=0-15", "if-range": '"etag"' },
+    ]) {
+      const ignored = await f.app.inject({ url: renditionUrl, headers: { ...headers, ...extra } });
+      assert.equal(ignored.statusCode, 200);
+      assert.equal(ignored.headers["accept-ranges"], "bytes");
+      assert.equal(ignored.headers["content-range"], undefined);
+      assert.equal(ignored.headers["content-length"], String(bytes.length));
+      assert.deepEqual(ignored.rawPayload, bytes);
+    }
+
+    const head = await f.app.inject({
+      method: "HEAD",
+      url: renditionUrl,
+      headers: { ...headers, range: "bytes=0-1" },
+    });
+    assert.equal(head.statusCode, 200);
+    assert.equal(head.headers["accept-ranges"], "bytes");
+    assert.equal(head.headers["content-range"], undefined);
+    assert.equal(head.headers["content-length"], String(bytes.length));
+    assert.equal(head.rawPayload.length, 0);
   } finally {
     await f.close();
   }
@@ -942,12 +1032,14 @@ for (const [name, key, code] of [
       addRendition(f, 32, key);
       const response = await f.app.inject({
         url: renditionUrl,
-        headers: { authorization: `Bearer ${await browserToken()}` },
+        headers: { authorization: `Bearer ${await browserToken()}`, range: "bytes=0-3" },
       });
       assert.equal(response.statusCode, code, response.payload);
       assert.equal(response.json().error, code === 404 ? "rendition_not_found" : "internal_error");
       assert.doesNotMatch(response.payload, /private|lumen-browser|symlink|\.mp4/);
       assert.equal(response.headers["cache-control"], "no-store");
+      assert.equal(response.headers["accept-ranges"], undefined);
+      assert.equal(response.headers["content-range"], undefined);
     } finally {
       await f.close();
     }

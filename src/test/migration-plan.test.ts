@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readTestMigrationPlan } from "./migration-plan.js";
 
-it("returns only the reviewed 001 through 005 up sections", async () => {
+it("returns only the reviewed 001 through 007 up sections", async () => {
   const plan = await readTestMigrationPlan();
   assert.deepEqual(
     plan.map((entry) => entry.name),
@@ -15,6 +15,8 @@ it("returns only the reviewed 001 through 005 up sections", async () => {
       "003_webhook_contract.sql",
       "004_webhook_encryption_key_metadata.sql",
       "005_upload_claims.sql",
+      "006_optional_account_email.sql",
+      "007_upload_expected_checksum.sql",
     ],
   );
   assert.match(
@@ -37,19 +39,21 @@ it("fails closed for missing, extra, or unsafe migration files", async () => {
       "003_webhook_contract.sql",
       "004_webhook_encryption_key_metadata.sql",
       "005_upload_claims.sql",
+      "006_optional_account_email.sql",
+      "007_upload_expected_checksum.sql",
     ];
     for (const name of names)
       await writeFile(
         join(directory, name),
         "-- Up Migration\nSELECT 1;\n-- Down Migration\nSELECT 1;\n",
       );
-    assert.equal((await readTestMigrationPlan(directory)).length, 5);
+    assert.equal((await readTestMigrationPlan(directory)).length, 7);
     await writeFile(
-      join(directory, "006_unreviewed.sql"),
+      join(directory, "008_unreviewed.sql"),
       "-- Up Migration\nSELECT 1;\n-- Down Migration\n",
     );
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
-    await rm(join(directory, "006_unreviewed.sql"));
+    await rm(join(directory, "008_unreviewed.sql"));
     await rm(join(directory, names[2]!));
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
     for (const unsafe of [
@@ -96,4 +100,20 @@ it("004 preserves historical ciphertext and guards new managed metadata without 
   assert.match(up, /NEW.url IS DISTINCT FROM OLD.url/);
   assert.match(up, /BEFORE INSERT OR UPDATE/);
   assert.doesNotMatch(up, /Migration 004 is forward-only/);
+});
+
+it("007 adds a nullable write-once expected upload checksum bound to an active claim", async () => {
+  const up = (await readTestMigrationPlan())[6]!.up;
+  assert.match(up, /ADD COLUMN upload_expected_sha256 VARCHAR\(64\) NULL/);
+  assert.match(up, /upload_claim_id IS NOT NULL/);
+  assert.match(up, /\^\[0-9a-f\]\{64\}\$/);
+  assert.match(up, /BEFORE UPDATE ON media_assets/);
+  assert.match(up, /NEW\.upload_expected_sha256 IS DISTINCT FROM OLD\.upload_expected_sha256/);
+  assert.match(up, /NEW\.storage_key IS DISTINCT FROM OLD\.storage_key/);
+  assert.match(up, /NEW\.file_size_bytes IS DISTINCT FROM OLD\.file_size_bytes/);
+  assert.doesNotMatch(up, /^\s*(UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/im);
+  assert.match(
+    await readFile("migrations/007_upload_expected_checksum.sql", "utf8"),
+    /Migration 007 is forward-only/,
+  );
 });

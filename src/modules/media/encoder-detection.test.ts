@@ -1,6 +1,6 @@
 import { it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAvailableH264Encoder } from "./transcoding.service.js";
@@ -45,7 +45,12 @@ it("treats spaces and shell metacharacters literally in the executable and its a
     "fixture ;& name.ts",
   );
   const executable = join(directory, "fake ffmpeg ;& name.exe");
-  await copyFile(process.execPath, executable);
+  if (process.platform === "win32") {
+    await copyFile(process.execPath, executable);
+  } else {
+    // The isolated runner mounts /tmp noexec. Resolve to the installed executable.
+    await symlink(process.execPath, executable);
+  }
   const { ffmpegPath, ffmpegArgsPrefix } = f.options;
   assert.equal(
     getAvailableH264Encoder(ffmpegPath, undefined, ffmpegArgsPrefix),

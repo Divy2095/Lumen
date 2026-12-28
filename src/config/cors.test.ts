@@ -153,10 +153,19 @@ it("handles unauthenticated Authorization preflight for JSON registration", asyn
       String(response.headers["access-control-allow-headers"]).toLowerCase(),
       /content-type/,
     );
+    assert.match(
+      String(response.headers["access-control-allow-headers"]).toLowerCase(),
+      /\brange\b/,
+    );
     assert.doesNotMatch(
       String(response.headers["access-control-allow-headers"]).toLowerCase(),
       /x-api-key/,
     );
+    const exposed = String(
+      response.headers["access-control-expose-headers"],
+    ).toLowerCase();
+    assert.match(exposed, /\baccept-ranges\b/);
+    assert.match(exposed, /\bcontent-range\b/);
     assert.equal(
       response.headers["access-control-allow-credentials"],
       undefined,
@@ -178,10 +187,10 @@ it("handles MP4 PUT preflight and exposes only the narrow method set", async () 
       .split(",")
       .map((value) => value.trim())
       .sort();
-    assert.deepEqual(methods, ["GET", "POST", "PUT"]);
+    assert.deepEqual(methods, ["GET", "PATCH", "POST", "PUT"]);
     assert.doesNotMatch(
       String(response.headers["access-control-allow-methods"]),
-      /DELETE|PATCH/,
+      /DELETE/,
     );
   } finally {
     await app.close();

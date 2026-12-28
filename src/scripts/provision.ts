@@ -1,4 +1,6 @@
 import { runWebhookCli } from "../modules/webhooks/webhook-management.cli.js";
+import { UploadRecoveryService } from "../modules/media/upload-recovery.service.js";
+import { UploadExpirationService } from "../modules/media/upload-expiration.service.js";
 import { WebhookManagementService } from "../modules/webhooks/webhook-management.service.js";
 import {
   WebhookEncryption,
@@ -59,7 +61,9 @@ const io: ProvisioningIO = {
 };
 
 const webhook = process.argv[2]?.startsWith("webhook:") === true;
-const connect = async (target: { database: string; role: string }) => {
+const uploadExpiration = process.argv[2] === "upload:expire";
+const uploadRecovery = uploadExpiration || process.argv[2] === "upload:expired:list";
+const checkedDatabaseConfig = (target: { database: string; role: string }) => {
   const config = getDatabasePoolConfig();
   const host = config.host ?? "127.0.0.1";
   if (
@@ -68,15 +72,20 @@ const connect = async (target: { database: string; role: string }) => {
     !/^[A-Za-z0-9_./:\[\]-]{1,255}$/.test(host)
   )
     throw new ProvisioningError("DATABASE_IDENTITY_MISMATCH");
-  const encryption = webhook
-    ? WebhookEncryption.fromEnvironment(process.env)
-    : undefined;
-  const allowlist = webhook
-    ? hostnameAllowlist(process.env.WEBHOOK_HOSTNAME_ALLOWLIST)
-    : [];
+  return { config, endpoint: { host, port: config.port ?? 5432 } };
+};
+const openConnection = async ({ config, endpoint }: ReturnType<typeof checkedDatabaseConfig>) => {
   const client = new Client({
     ...config,
     application_name: "lumen-operator-provisioning",
+    ...(uploadRecovery ? {
+      statement_timeout: 5_000,
+      query_timeout: 8_000,
+    } : {}),
+    ...(uploadExpiration ? {
+      connectionTimeoutMillis: 5_000,
+      idle_in_transaction_session_timeout: 10_000,
+    } : {}),
   });
   client.on("error", () => {});
   try {
@@ -85,12 +94,35 @@ const connect = async (target: { database: string; role: string }) => {
     await client.end().catch(() => {});
     throw new ProvisioningError("DATABASE_OPERATION_FAILED");
   }
+  return { client, endpoint };
+};
+const connect = async (target: { database: string; role: string }) => {
+  const databaseConfig = checkedDatabaseConfig(target);
+  const encryption = webhook
+    ? WebhookEncryption.fromEnvironment(process.env)
+    : undefined;
+  const allowlist = webhook
+    ? hostnameAllowlist(process.env.WEBHOOK_HOSTNAME_ALLOWLIST)
+    : [];
+  const { client, endpoint } = await openConnection(databaseConfig);
   return {
     service: new ProvisioningService(client, target),
+    uploadRecoveryService: new UploadRecoveryService(client),
+    ...(uploadExpiration ? {
+      uploadExpirationService: new UploadExpirationService(async () => {
+        const { client: operationClient } = await openConnection(checkedDatabaseConfig(target));
+        const service = new ProvisioningService(operationClient, target);
+        return {
+          db: operationClient,
+          verifyTarget: () => service.verifyTarget(),
+          close: () => operationClient.end(),
+        };
+      }),
+    } : {}),
     webhookService: encryption
       ? new WebhookManagementService(client, target, encryption, allowlist)
       : undefined,
-    endpoint: { host, port: config.port ?? 5432 },
+    endpoint,
     close: () => client.end(),
   };
 };

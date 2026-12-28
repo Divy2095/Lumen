@@ -960,22 +960,34 @@ describe("Milestone 3.5.3: Video Transcoding Suite", () => {
       assert.strictEqual(r1080p.status, "failed");
     });
 
-    it("GET /v1/media/:id/renditions/:profile returns 200 streaming MP4 with correct headers", async () => {
+    it("GET /v1/media/:id/renditions/:profile streams the full MP4 or a single byte range", async () => {
+      const url = `/v1/media/${apiAssetId}/renditions/360p`;
+      const headers = { Authorization: `Bearer ${activeApiKey}` };
       const res = await app.inject({
         method: "GET",
-        url: `/v1/media/${apiAssetId}/renditions/360p`,
-        headers: { Authorization: `Bearer ${activeApiKey}` },
+        url,
+        headers,
       });
 
       assert.strictEqual(res.statusCode, 200);
       assert.strictEqual(res.headers["content-type"], "video/mp4");
       assert.strictEqual(res.headers["cache-control"], "no-store");
-      assert.strictEqual(res.headers["accept-ranges"], undefined);
+      assert.strictEqual(res.headers["accept-ranges"], "bytes");
       assert.ok(Number(res.headers["content-length"]) > 0);
 
       // Verify returned bytes match the actual file bytes
       const actualFileBytes = await readFile(apiRenditionDiskPath);
       assert.strictEqual(res.rawPayload.length, actualFileBytes.length);
+
+      const partial = await app.inject({
+        method: "GET",
+        url,
+        headers: { ...headers, Range: "bytes=4-7" },
+      });
+      assert.strictEqual(partial.statusCode, 206);
+      assert.strictEqual(partial.headers["content-range"], `bytes 4-7/${actualFileBytes.length}`);
+      assert.strictEqual(partial.headers["content-length"], "4");
+      assert.deepStrictEqual(partial.rawPayload, actualFileBytes.subarray(4, 8));
     });
 
     it("GET /v1/media/:id/renditions/:profile rejects unauthenticated request with 401", async () => {

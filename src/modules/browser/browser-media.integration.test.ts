@@ -214,13 +214,22 @@ for (const withRenditions of [false, true]) it(
           assert.equal(entry.current_output.mime_type, "video/mp4");
         }
         const url = origin + low.current_output.url;
-        const delivered = await fetch(url, { headers: { ...headers, range: "bytes=0-1" } });
+        const partial = await fetch(url, { headers: { ...headers, range: "bytes=0-1" } });
+        assert.equal(partial.status, 206);
+        assert.equal(partial.headers.get("content-type"), "video/mp4");
+        assert.equal(partial.headers.get("cache-control"), "no-store");
+        assert.equal(partial.headers.get("accept-ranges"), "bytes");
+        assert.equal(partial.headers.get("content-range"), `bytes 0-1/${low.current_output.file_size_bytes}`);
+        assert.equal(Number(partial.headers.get("content-length")), 2);
+        const partialBytes = Buffer.from(await partial.arrayBuffer());
+        const delivered = await fetch(url, { headers });
         assert.equal(delivered.status, 200);
         assert.equal(delivered.headers.get("content-type"), "video/mp4");
         assert.equal(delivered.headers.get("cache-control"), "no-store");
-        assert.equal(delivered.headers.get("accept-ranges"), null);
+        assert.equal(delivered.headers.get("accept-ranges"), "bytes");
         assert.equal(delivered.headers.get("content-range"), null);
         const mp4 = Buffer.from(await delivered.arrayBuffer());
+        assert.deepEqual(partialBytes, mp4.subarray(0, 2));
         assert.equal(mp4.length, low.current_output.file_size_bytes);
         assert.equal(Number(delivered.headers.get("content-length")), mp4.length);
         assert.equal(mp4.toString("ascii", 4, 8), "ftyp");

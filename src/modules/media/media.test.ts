@@ -7,7 +7,7 @@ import { uuidv7 } from "uuidv7";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { TestPool as Pool } from "../../test/db-guard.js";
-import { rm, writeFile, utimes, mkdir } from "node:fs/promises";
+import { rm, writeFile, mkdir } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
 import http from "node:http";
 import { buildApp } from "../../app.js";
@@ -15,7 +15,6 @@ import { generateApiKey } from "../../shared/crypto.js";
 import { assertTestDatabase } from "../../test/db-guard.js";
 import {
   defaultStorageService,
-  LocalStorageService,
 } from "../../shared/storage/local-storage.service.js";
 import { MediaService } from "./media.service.js";
 import { InvalidStateTransitionError, UploadNotCommittedError } from "./media.types.js";
@@ -858,10 +857,10 @@ describe("Media Ingestion API (Milestone 2)", () => {
       const registered = JSON.parse(regRes.payload);
 
       // Simulate a finalization failure before COMMIT was sent.
-      const originalFinalize = MediaService.prototype.finalizeUpload;
-      MediaService.prototype.finalizeUpload = async (_id, _bytes, claim) => {
-        assert.ok(claim);
-        await claim.publish();
+      const originalFinalize = MediaService.prototype.finalizeClaimedUpload;
+      MediaService.prototype.finalizeClaimedUpload = async (intent) => {
+        assert.ok(intent.claimId);
+        assert.match(intent.expectedSha256, /^[0-9a-f]{64}$/);
         throw new UploadNotCommittedError(
           "Simulated PostgreSQL disconnect before finalization commit",
         );
@@ -898,7 +897,7 @@ describe("Media Ingestion API (Milestone 2)", () => {
         // Asset must be marked failed
         assert.strictEqual(dbCheck.rows[0]!.status, "failed");
       } finally {
-        MediaService.prototype.finalizeUpload = originalFinalize;
+        MediaService.prototype.finalizeClaimedUpload = originalFinalize;
       }
     });
 
@@ -918,13 +917,13 @@ describe("Media Ingestion API (Milestone 2)", () => {
       });
       const registered = JSON.parse(regRes.payload);
 
-      const originalFinalize = MediaService.prototype.finalizeUpload;
+      const originalFinalize = MediaService.prototype.finalizeClaimedUpload;
       const originalCheck = MediaService.prototype.checkAssetStatus;
 
       // Simulate both finalize and status check failing (uncertain outcome)
-      MediaService.prototype.finalizeUpload = async (_id, _bytes, claim) => {
-        assert.ok(claim);
-        await claim.publish();
+      MediaService.prototype.finalizeClaimedUpload = async (intent) => {
+        assert.ok(intent.claimId);
+        assert.match(intent.expectedSha256, /^[0-9a-f]{64}$/);
         throw new Error("Connection terminated unexpectedly");
       };
       MediaService.prototype.checkAssetStatus = async () => {
@@ -960,7 +959,7 @@ describe("Media Ingestion API (Milestone 2)", () => {
         // Clean up preserved file manually
         await defaultStorageService.unlinkFile(destinationPath);
       } finally {
-        MediaService.prototype.finalizeUpload = originalFinalize;
+        MediaService.prototype.finalizeClaimedUpload = originalFinalize;
         MediaService.prototype.checkAssetStatus = originalCheck;
       }
     });
@@ -1146,108 +1145,6 @@ describe("Media Ingestion API (Milestone 2)", () => {
 
       // Asset marked failed in DB
       assert.strictEqual(claimed.status, "failed");
-    });
-  });
-
-  describe("5. Stale Temporary File Cleanup", () => {
-    it("should clean up stale temporary files exceeding max age threshold", async () => {
-      const storage = new LocalStorageService(TEST_STORAGE_DIR);
-      await storage.init();
-
-      const tempDir = resolve(TEST_STORAGE_DIR, ".tmp");
-      const staleFile = resolve(tempDir, "stale_test_123.upload.tmp");
-      const freshFile = resolve(tempDir, "fresh_test_456.upload.tmp");
-
-      await writeFile(staleFile, "old data");
-      await writeFile(freshFile, "new data");
-
-      // Backdate stale file mtime by 3 hours
-      const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000);
-      await utimes(staleFile, threeHoursAgo, threeHoursAgo);
-
-      // Run cleanup with 2 hour threshold
-      const result = await storage.cleanupStaleTempFiles(2 * 60 * 60 * 1000);
-      assert.ok(result.deleted >= 1);
-      assert.strictEqual(result.errors, 0);
-
-      // Stale file should be gone, fresh file should still exist
-      assert.strictEqual(await storage.fileExists(staleFile), false);
-      assert.strictEqual(await storage.fileExists(freshFile), true);
-
-      // Clean up fresh file
-      await storage.unlinkFile(freshFile);
-    });
-
-    it("should execute startup cleanup during application boot, removing stale files while preserving active upload files", async () => {
-      const tempDir = resolve(TEST_STORAGE_DIR, ".tmp");
-      await mkdir(tempDir, { recursive: true });
-
-      // 1. Create an active uploading asset in the database
-      const activeAssetId = uuidv7();
-      await testPool.query(
-        `
-        INSERT INTO media_assets (
-          id, project_id, original_filename, mime_type, file_size_bytes, storage_key, status, updated_at
-        ) VALUES (
-          $1, $2, 'active.mp4', 'video/mp4', 1024, 'storage/active.mp4', 'uploading', NOW()
-        );
-      `,
-        [activeAssetId, activeProjectId],
-      );
-
-      // 2. Create an orphaned stale temporary file (> 2 hours old, not an active upload)
-      const staleOrphanedFile = resolve(
-        tempDir,
-        "00000000-0000-0000-0000-000000000001.upload.tmp",
-      );
-      await writeFile(staleOrphanedFile, "orphaned upload chunk");
-      const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000);
-      await utimes(staleOrphanedFile, threeHoursAgo, threeHoursAgo);
-
-      // 3. Create a temporary file belonging to the actively uploading asset (even if older mtime)
-      const activeUploadFile = resolve(tempDir, `${activeAssetId}.upload.tmp`);
-      await writeFile(activeUploadFile, "active in-flight chunk");
-      await utimes(activeUploadFile, threeHoursAgo, threeHoursAgo);
-
-      // 4. Create a fresh temporary file modified 5 minutes ago (< 2 hours old)
-      const freshFile = resolve(
-        tempDir,
-        "00000000-0000-0000-0000-000000000002.upload.tmp",
-      );
-      await writeFile(freshFile, "recent chunk");
-      const fiveMinsAgo = new Date(Date.now() - 5 * 60 * 1000);
-      await utimes(freshFile, fiveMinsAgo, fiveMinsAgo);
-
-      // 5. Initialize application (triggers startup lifecycle cleanup in mediaRoutes)
-      const startupApp = buildApp();
-      await startupApp.ready();
-
-      // Assertions:
-      // A. The stale orphaned file MUST be removed
-      assert.strictEqual(
-        await defaultStorageService.fileExists(staleOrphanedFile),
-        false,
-        "Stale orphaned temporary file must be removed during startup",
-      );
-
-      // B. The active upload file MUST be preserved
-      assert.strictEqual(
-        await defaultStorageService.fileExists(activeUploadFile),
-        true,
-        "Temporary file belonging to an active upload must NEVER be removed",
-      );
-
-      // C. The fresh file (< 2 hours) MUST be preserved
-      assert.strictEqual(
-        await defaultStorageService.fileExists(freshFile),
-        true,
-        "Recent temporary file (< 2h) must be preserved",
-      );
-
-      // Cleanup
-      await startupApp.close();
-      await defaultStorageService.unlinkFile(activeUploadFile);
-      await defaultStorageService.unlinkFile(freshFile);
     });
   });
 

@@ -1,8 +1,8 @@
 import "../../test/integration-preload.js";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { readFile, readdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { it, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PoolClient, QueryResult } from "pg";
@@ -16,6 +16,10 @@ import { removeTestStorage, testStorageDirectory } from "../../test/test-environ
 import { mediaRoutes } from "./media.route.js";
 import { MediaService } from "./media.service.js";
 import { InvalidStateTransitionError } from "./media.types.js";
+import {
+  createLocalOriginalUploadVerifier,
+  recoverClaimedUpload,
+} from "./upload-publication.js";
 
 const bytes = Buffer.from("000000106674797069736f6d00000000", "hex");
 
@@ -222,6 +226,57 @@ async function fixture(t: TestContext) {
   };
   return { dir, observer, service, register, pool, app, snapshot, work };
 }
+
+it("recovers a verified original from a fresh connection without duplicating jobs", async (t) => {
+  const f = await fixture(t);
+  const asset = await f.register();
+  const claimed = await f.service.claimUploadToken(asset.id, asset.upload_token);
+  assert.ok(claimed.claimed);
+  const { id: assetId, projectId, claimId, storageKey, fileSizeBytes } = claimed.asset;
+  const target = { projectId, assetId, claimId };
+  const expectedSha256 = createHash("sha256").update(bytes).digest("hex");
+  const intent = { ...target, storageKey, fileSizeBytes, expectedSha256 };
+  assert.deepEqual(await f.service.recordUploadExpectedSha256(intent), { recorded: true });
+  await assert.rejects(
+    f.observer.query("UPDATE media_assets SET upload_expected_sha256=$2 WHERE id=$1", [assetId, "f".repeat(64)]),
+    { code: "23514" },
+  );
+  await assert.rejects(
+    f.observer.query("UPDATE media_assets SET storage_key=$2 WHERE id=$1", [assetId, "different.mp4"]),
+    { code: "23514" },
+  );
+
+  const filePath = defaultStorageService.resolvePath(storageKey);
+  await mkdir(dirname(filePath), { recursive: true });
+  await writeFile(filePath, bytes, { flag: "wx" });
+  await f.work(assetId, 0);
+
+  const recovery = new MediaService(f.pool());
+  const competingRecovery = new MediaService(f.pool());
+  const verifier = createLocalOriginalUploadVerifier(defaultStorageService);
+  const outcomes = await Promise.all([
+    recoverClaimedUpload(recovery, verifier, target),
+    recoverClaimedUpload(competingRecovery, verifier, target),
+  ]);
+  assert.deepEqual(outcomes.map(result => result.outcome).sort(), ["already_ready", "recovered"]);
+  assert.equal((await recoverClaimedUpload(recovery, verifier, target)).outcome, "already_ready");
+  assert.equal((await f.snapshot(assetId)).status, "ready");
+  assert.deepEqual(await readFile(filePath), bytes);
+  await f.work(assetId, 2);
+});
+
+it("reserves the remote publication budget after the transfer window", async (t) => {
+  const f = await fixture(t);
+  const asset = await f.register();
+  const before = (await f.observer.query("SELECT clock_timestamp() AS now")).rows[0].now as Date;
+  // Zero transfer time models an upload that has exhausted its transfer window.
+  const claim = await f.service.claimUploadToken(asset.id, asset.upload_token, 0, 80_000);
+  assert.ok(claim.claimed);
+  const after = (await f.observer.query("SELECT clock_timestamp() AS now")).rows[0].now as Date;
+  const deadline = (await f.snapshot(asset.id)).upload_claim_deadline_at as Date;
+  assert.ok(deadline.getTime() >= before.getTime() + 110_000);
+  assert.ok(deadline.getTime() <= after.getTime() + 110_000);
+});
 
 function upload(app: ReturnType<typeof buildApp>, asset: { upload_url: string; upload_token: string }) {
   return app.inject({
