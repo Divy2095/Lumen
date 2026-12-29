@@ -27,9 +27,15 @@ import { createMediaWorker, type WorkerLogger } from "./worker.js";
 import { processJob } from "./processor.js";
 import { RetryProcessingError } from "./job-lease.js";
 import { defaultStorageService } from "../shared/storage/local-storage.service.js";
+import {
+  createStorageRuntime,
+  resolveStorageRuntimeConfig,
+  type StorageRuntime,
+} from "../shared/storage/storage-runtime.js";
 
 describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
   let pool: Pool;
+  let localRuntime: StorageRuntime;
   let mediaService: MediaService;
   let redisAvailable = false;
   let testQueueName: string;
@@ -43,12 +49,14 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
   };
 
   before(async () => {
+    process.env.STORAGE_BACKEND ??= "local";
     pool = createDatabasePool({
       database: process.env.PGDATABASE ?? "lumen_test",
     });
     await assertTestDatabase(pool);
     await defaultStorageService.init();
-    mediaService = new MediaService(pool);
+    localRuntime = createStorageRuntime();
+    mediaService = new MediaService(pool, localRuntime);
 
     // Fast probe to determine Redis availability
     const probeClient = createRedisConnection({
@@ -87,6 +95,7 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
     if (queueEvents) {
       await queueEvents.close();
     }
+    localRuntime?.close();
     await pool.end();
   });
 
@@ -102,6 +111,7 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
     const assetId = uuidv7();
 
     const storageKey = `media/${projectId}/${assetId}/original.mp4`;
+    const storageDestinationId = resolveStorageRuntimeConfig().defaultDestinationId;
 
     await pool.query(
       `WITH acc AS (
@@ -111,14 +121,15 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
        )
        INSERT INTO media_assets (
          id, project_id, original_filename, mime_type, file_size_bytes, uploaded_bytes,
-         storage_key, status
-       ) VALUES ($4, $3, 'sample.mp4', 'video/mp4', 48796, 0, $5, 'uploading');`,
+         storage_key, storage_destination_id, status
+       ) VALUES ($4, $3, 'sample.mp4', 'video/mp4', 48796, 0, $5, $6, 'uploading');`,
       [
         accountId,
         `outbox-${Date.now()}-${uuidv7()}@example.com`,
         projectId,
         assetId,
         storageKey,
+        storageDestinationId,
       ],
     );
 
@@ -739,6 +750,7 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
       const worker = createMediaWorker({
         queueName: testQueueName,
         db: pool,
+        storageRuntime: localRuntime,
         logger: silentLogger,
       });
 
@@ -843,8 +855,8 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
 
       // Run two workers concurrently attempting to process the exact same job
       const results = await Promise.allSettled([
-        processJob(mockJob, pool, { workerId: "worker-A" }),
-        processJob(mockJob, pool, { workerId: "worker-B" }),
+        processJob(mockJob, pool, { workerId: "worker-A", storageRuntime: localRuntime }),
+        processJob(mockJob, pool, { workerId: "worker-B", storageRuntime: localRuntime }),
       ]);
       const completed = results.filter(
         (r) =>
@@ -867,7 +879,9 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
           );
       }
       // Only a subsequent delivery after confirmed completion may acknowledge completion.
-      const redelivered = await processJob(mockJob, pool);
+      const redelivered = await processJob(mockJob, pool, {
+        storageRuntime: localRuntime,
+      });
       assert.strictEqual(
         "status" in redelivered && redelivered.status,
         "already_completed",
@@ -1018,6 +1032,7 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
       // Worker receives duplicate job
       const result = await processJob(duplicateJob, pool, {
         workerId: "worker-dup",
+        storageRuntime: localRuntime,
       });
 
       assert.strictEqual(
@@ -1085,6 +1100,7 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
       // New worker claims and processes the expired job
       const result = await processJob(recoveryJob, pool, {
         workerId: "recovery-worker-2",
+        storageRuntime: localRuntime,
       });
 
       assert.strictEqual((result as ProcessingJobResult).status, "completed");
@@ -1158,6 +1174,7 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
         await processJob(mockJob, pool, {
           workerId: "worker-A-short-lease",
           leaseDurationMs: 10,
+          storageRuntime: localRuntime,
         });
       }, /Worker lease expired or was revoked/);
 
@@ -1252,6 +1269,7 @@ describe("Transactional Outbox Integration Suite (Milestone 3.2)", () => {
       const workerBResult = (await processJob(mockJob, pool, {
         workerId: "worker-B-reclaimer",
         leaseDurationMs: 60000,
+        storageRuntime: localRuntime,
       })) as ProcessingJobResult;
 
       assert.strictEqual(workerBResult.status, "completed");

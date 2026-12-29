@@ -11,33 +11,85 @@ import {
   type ClaimedUploadIntent,
   type OriginalUploadPublisher,
 } from "./upload-publication.js";
-import { defaultStorageService } from "../../shared/storage/local-storage.service.js";
+import {
+  defaultStorageService,
+  type StorageService,
+} from "../../shared/storage/local-storage.service.js";
 import type { ObjectStorageReader } from "../../shared/storage/object-reader.js";
+import {
+  UnconfiguredStorageDestinationError,
+  type StorageRuntime,
+} from "../../shared/storage/storage-runtime.js";
 import { getStorageConfig } from "../../config/storage.js";
 import { InvalidTranscodingConfigError } from "./transcoding-profiles.js";
 import { registrationBodySchema } from "./media.schema.js";
 import {
   deliverRenditionFile,
   deliverThumbnailFile,
+  resolveDeliveryBackend,
 } from "./rendition-delivery.js";
 
 export interface MediaRoutesOptions {
+  storageRuntime?: StorageRuntime;
   originalPublisher?: OriginalUploadPublisher;
   objectReader?: ObjectStorageReader;
   publicationTimeoutMs?: number;
+}
+
+function resolveUploadBackend(
+  storageRuntime: StorageRuntime | undefined,
+  storageDestinationId: string | null | undefined,
+  fallbackPublisher: OriginalUploadPublisher,
+  fallbackTimeoutMs: number | undefined,
+): {
+  resolvedDestinationId: string | undefined;
+  originalPublisher: OriginalUploadPublisher;
+  scratchStorage: StorageService;
+  publicationTimeoutMs: number;
+} {
+  if (storageRuntime) {
+    const dest = storageRuntime.resolveDestination(
+      storageDestinationId ?? null,
+    );
+    return {
+      resolvedDestinationId: dest.id,
+      originalPublisher: dest.originalPublisher,
+      scratchStorage: dest.scratchStorage,
+      publicationTimeoutMs: dest.publicationTimeoutMs,
+    };
+  }
+  if (typeof storageDestinationId === "string") {
+    throw new UnconfiguredStorageDestinationError(storageDestinationId);
+  }
+  return {
+    resolvedDestinationId: undefined,
+    originalPublisher: fallbackPublisher,
+    scratchStorage: defaultStorageService,
+    publicationTimeoutMs: fallbackTimeoutMs ?? 0,
+  };
 }
 
 export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
   fastify,
   options,
 ) => {
-  const mediaService = new MediaService(fastify.db);
-  const originalPublisher =
+  const mediaService = new MediaService(fastify.db, options.storageRuntime);
+  const fallbackOriginalPublisher =
     options.originalPublisher ??
     createLocalOriginalUploadPublisher(defaultStorageService);
 
   try {
     await defaultStorageService.init();
+    if (options.storageRuntime) {
+      for (const dest of options.storageRuntime.destinations.values()) {
+        if (
+          dest.backend === "local" &&
+          dest.localStorage !== defaultStorageService
+        ) {
+          await dest.localStorage.init();
+        }
+      }
+    }
   } catch {
     throw new Error("Unable to initialize local media storage");
   }
@@ -183,12 +235,23 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
       });
     }
 
-    // 5. Atomically claim the asset and consume upload token
+    // Resolve destination before consuming upload token so claim deadline uses its PUT+HEAD budget.
+    const expectedDestinationId = preflight.asset.storageDestinationId ?? null;
+    const uploadTarget = resolveUploadBackend(
+      options.storageRuntime,
+      expectedDestinationId,
+      fallbackOriginalPublisher,
+      options.publicationTimeoutMs,
+    );
+
+    // 5. Atomically claim the asset and consume upload token (pinning legacy NULL -> resolved ID).
     const claimResult = await mediaService.claimUploadToken(
       assetId,
       rawUploadToken,
       storageConfig.maxUploadDurationMs,
-      options.publicationTimeoutMs,
+      uploadTarget.publicationTimeoutMs,
+      expectedDestinationId,
+      uploadTarget.resolvedDestinationId,
     );
     if (!claimResult.claimed) {
       switch (claimResult.reason) {
@@ -218,11 +281,17 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
     }
 
     const asset = claimResult.asset;
+    const pinnedDestinationId = asset.storageDestinationId ?? null;
+    const expectedPinnedDestinationId =
+      uploadTarget.resolvedDestinationId ?? expectedDestinationId;
+    if (pinnedDestinationId !== expectedPinnedDestinationId) {
+      throw new Error("Upload storage destination changed during claim");
+    }
 
     // 6. Prepare temporary file stream and lifecycle trackers
     const tempFileName = `${asset.id}.${asset.claimId}.upload.tmp`;
     const { writeStream, tempFilePath } =
-      defaultStorageService.createTempWriteStream(tempFileName);
+      uploadTarget.scratchStorage.createTempWriteStream(tempFileName);
     const inspector = new Mp4StreamInspector(asset.fileSizeBytes);
     const hashTransform = createSha256Transform();
 
@@ -234,7 +303,7 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
     const cleanupTempFile = async () => {
       if (ownsTempFile && !tempFileConsumed && !tempCleanupDone) {
         tempCleanupDone = true;
-        await defaultStorageService.unlinkFile(tempFilePath);
+        await uploadTarget.scratchStorage.unlinkFile(tempFilePath);
       }
     };
     const sendResponse = async (status: number, body: unknown) => {
@@ -336,7 +405,7 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
 
       const expectedSha256 = hashTransform.getDigest();
       const tempVerification = await verifyLocalTempUploadFile(
-        defaultStorageService,
+        uploadTarget.scratchStorage,
         tempFilePath,
         asset.fileSizeBytes,
         expectedSha256,
@@ -352,6 +421,7 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
         projectId: asset.projectId,
         claimId: asset.claimId,
         storageKey: asset.storageKey,
+        storageDestinationId: pinnedDestinationId,
         fileSizeBytes: asset.fileSizeBytes,
         expectedSha256,
       };
@@ -386,6 +456,8 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
             persisted.kind === "uploading" &&
             persisted.claimActive &&
             persisted.intent.storageKey === intent.storageKey &&
+            (persisted.intent.storageDestinationId ?? null) ===
+              (intent.storageDestinationId ?? null) &&
             persisted.intent.fileSizeBytes === intent.fileSizeBytes &&
             persisted.intent.expectedSha256 === intent.expectedSha256
           ) {
@@ -408,7 +480,7 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
 
       // 8. Publish create-only immutable object OUTSIDE any PostgreSQL transaction/lock.
       try {
-        const published = await originalPublisher.publishOriginal(
+        const published = await uploadTarget.originalPublisher.publishOriginal(
           tempFilePath,
           intent,
         );
@@ -420,7 +492,7 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
           "Upload publication did not return cleanly; verifying destination object",
         );
         const destinationVerification = await verifyOriginalWithIntent(
-          originalPublisher,
+          uploadTarget.originalPublisher,
           intent,
         );
         if (destinationVerification.status !== "matched") {
@@ -465,13 +537,13 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
           try {
             if (await mediaService.markUploadFailed(asset.id, asset.claimId)) {
               if (publishedByThisAttempt) {
-                if (!originalPublisher.removeUncommittedOriginal) {
+                if (!uploadTarget.originalPublisher.removeUncommittedOriginal) {
                   fastify.log.warn(
                     { assetId: asset.id, storageKey: asset.storageKey },
                     "Adapter does not perform rollback deletion; retaining uncommitted original",
                   );
                 } else if (
-                  !(await originalPublisher.removeUncommittedOriginal(intent))
+                  !(await uploadTarget.originalPublisher.removeUncommittedOriginal(intent))
                 ) {
                   fastify.log.warn(
                     { assetId: asset.id, storageKey: asset.storageKey },
@@ -641,11 +713,18 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
         });
       }
 
+      const deliveryBackend = resolveDeliveryBackend({
+        storageRuntime: options.storageRuntime,
+        storageDestinationId: thumbnail.storageDestinationId,
+        fallbackStorage: defaultStorageService,
+        fallbackObjectReader: options.objectReader,
+      });
+
       return deliverThumbnailFile({
         request,
         reply,
-        storage: defaultStorageService,
-        objectReader: options.objectReader,
+        storage: deliveryBackend.storage,
+        objectReader: deliveryBackend.objectReader,
         storageKey: thumbnail.storageKey,
         mimeType: thumbnail.mimeType,
         fileSizeBytes: thumbnail.fileSizeBytes,
@@ -727,11 +806,18 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
       }
 
       // Ready: validate file handle and stream full or single byte-range MP4
+      const deliveryBackend = resolveDeliveryBackend({
+        storageRuntime: options.storageRuntime,
+        storageDestinationId: rendition.storageDestinationId,
+        fallbackStorage: defaultStorageService,
+        fallbackObjectReader: options.objectReader,
+      });
+
       return deliverRenditionFile({
         request,
         reply,
-        storage: defaultStorageService,
-        objectReader: options.objectReader,
+        storage: deliveryBackend.storage,
+        objectReader: deliveryBackend.objectReader,
         storageKey: rendition.storageKey,
         mimeType: rendition.mimeType,
         fileSizeBytes: rendition.fileSizeBytes,

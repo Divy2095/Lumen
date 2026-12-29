@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readTestMigrationPlan } from "./migration-plan.js";
 
-it("returns only the reviewed 001 through 007 up sections", async () => {
+it("returns only the reviewed 001 through 008 up sections", async () => {
   const plan = await readTestMigrationPlan();
   assert.deepEqual(
     plan.map((entry) => entry.name),
@@ -17,6 +17,7 @@ it("returns only the reviewed 001 through 007 up sections", async () => {
       "005_upload_claims.sql",
       "006_optional_account_email.sql",
       "007_upload_expected_checksum.sql",
+      "008_storage_destinations.sql",
     ],
   );
   assert.match(
@@ -41,19 +42,20 @@ it("fails closed for missing, extra, or unsafe migration files", async () => {
       "005_upload_claims.sql",
       "006_optional_account_email.sql",
       "007_upload_expected_checksum.sql",
+      "008_storage_destinations.sql",
     ];
     for (const name of names)
       await writeFile(
         join(directory, name),
         "-- Up Migration\nSELECT 1;\n-- Down Migration\nSELECT 1;\n",
       );
-    assert.equal((await readTestMigrationPlan(directory)).length, 7);
+    assert.equal((await readTestMigrationPlan(directory)).length, 8);
     await writeFile(
-      join(directory, "008_unreviewed.sql"),
+      join(directory, "009_unreviewed.sql"),
       "-- Up Migration\nSELECT 1;\n-- Down Migration\n",
     );
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
-    await rm(join(directory, "008_unreviewed.sql"));
+    await rm(join(directory, "009_unreviewed.sql"));
     await rm(join(directory, names[2]!));
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
     for (const unsafe of [
@@ -115,5 +117,22 @@ it("007 adds a nullable write-once expected upload checksum bound to an active c
   assert.match(
     await readFile("migrations/007_upload_expected_checksum.sql", "utf8"),
     /Migration 007 is forward-only/,
+  );
+});
+
+it("008 adds nullable immutable storage destination metadata without guessing legacy rows", async () => {
+  const up = (await readTestMigrationPlan())[7]!.up;
+  assert.match(up, /ADD COLUMN default_storage_destination_id VARCHAR\(64\) NULL/);
+  assert.match(up, /ADD COLUMN storage_destination_id VARCHAR\(64\) NULL/);
+  assert.match(up, /chk_projects_default_storage_destination/);
+  assert.match(up, /chk_media_assets_storage_destination/);
+  assert.match(up, /chk_media_outputs_storage_destination/);
+  assert.match(up, /trg_media_assets_storage_destination/);
+  assert.match(up, /trg_media_outputs_storage_destination/);
+  assert.match(up, /NEW\.storage_destination_id IS DISTINCT FROM OLD\.storage_destination_id/);
+  assert.doesNotMatch(up, /^\s*(UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/im);
+  assert.match(
+    await readFile("migrations/008_storage_destinations.sql", "utf8"),
+    /Migration 008 is forward-only/,
   );
 });

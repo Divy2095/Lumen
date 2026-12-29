@@ -16,15 +16,20 @@ import {
   buildSharedS3ClientConfig,
   createSharedS3Client,
   createStorageRuntime,
+  deriveImplicitStorageDestinationId,
   mediaRouteStorageOptions,
   resolveStorageRuntimeConfig,
   S3_PILOT_WORKER_CONCURRENCY,
   STORAGE_BACKEND_ENV,
+  STORAGE_DEFAULT_DESTINATION_ID_ENV,
+  STORAGE_DESTINATIONS_ENV,
+  STORAGE_LEGACY_DESTINATION_ID_ENV,
   STORAGE_S3_BUCKET_ENV,
   STORAGE_S3_EXPECTED_BUCKET_OWNER_ENV,
   STORAGE_S3_REGION_ENV,
   STORAGE_S3_REQUEST_TIMEOUT_MS_ENV,
   STORAGE_S3_UPLOAD_TIMEOUT_MS_ENV,
+  UnconfiguredStorageDestinationError,
   workerStorageOptions,
   type SharedS3Client,
 } from "./storage-runtime.js";
@@ -38,6 +43,9 @@ const validS3Env: NodeJS.ProcessEnv = {
 
 const storageEnvKeys = [
   STORAGE_BACKEND_ENV,
+  STORAGE_DESTINATIONS_ENV,
+  STORAGE_DEFAULT_DESTINATION_ID_ENV,
+  STORAGE_LEGACY_DESTINATION_ID_ENV,
   STORAGE_S3_BUCKET_ENV,
   STORAGE_S3_REGION_ENV,
   STORAGE_S3_EXPECTED_BUCKET_OWNER_ENV,
@@ -112,19 +120,40 @@ function createFakeSharedClient() {
   };
 }
 
-it("defaults to local storage when STORAGE_BACKEND is absent or explicitly local", () => {
-  assert.deepEqual(resolveStorageRuntimeConfig({}), { backend: "local" });
-  assert.deepEqual(
-    resolveStorageRuntimeConfig({ [STORAGE_BACKEND_ENV]: "local" }),
-    { backend: "local" },
+it("defaults to managed S3 when STORAGE_BACKEND is absent and requires explicit local mode for local storage", () => {
+  assert.throws(() => resolveStorageRuntimeConfig({}), /STORAGE_S3_BUCKET/);
+
+  const implicitS3Env = { ...validS3Env };
+  delete implicitS3Env[STORAGE_BACKEND_ENV];
+  const implicitS3 = resolveStorageRuntimeConfig(implicitS3Env);
+  assert.equal(implicitS3.backend, "s3");
+  const expectedImplicitS3Id = deriveImplicitStorageDestinationId({
+    backend: "s3",
+    bucket: "lumen-pilot-private",
+    region: "us-east-1",
+    expectedBucketOwner: "123456789012",
+  });
+  assert.equal(implicitS3.defaultDestinationId, expectedImplicitS3Id);
+  assert.equal(implicitS3.legacyDestinationId, null);
+  assert.equal(implicitS3.hasS3Destinations, true);
+
+  const localExplicit = resolveStorageRuntimeConfig({
+    [STORAGE_BACKEND_ENV]: "local",
+  });
+  assert.equal(localExplicit.backend, "local");
+  assert.equal(localExplicit.hasS3Destinations, false);
+  assert.equal(localExplicit.legacyDestinationId, null);
+  assert.equal(
+    localExplicit.defaultDestinationId,
+    deriveImplicitStorageDestinationId({ backend: "local", baseDir: "storage" }),
   );
-  assert.deepEqual(
-    resolveStorageRuntimeConfig({
-      [STORAGE_BACKEND_ENV]: "local",
-      [STORAGE_S3_BUCKET_ENV]: "",
-    }),
-    { backend: "local" },
-  );
+
+  const localWithEmptyBucket = resolveStorageRuntimeConfig({
+    [STORAGE_BACKEND_ENV]: "local",
+    [STORAGE_S3_BUCKET_ENV]: "",
+  });
+  assert.equal(localWithEmptyBucket.backend, "local");
+  assert.equal(localWithEmptyBucket.hasS3Destinations, false);
 });
 
 it("rejects invalid STORAGE_BACKEND values without echoing raw values", () => {
@@ -143,10 +172,11 @@ it("rejects invalid STORAGE_BACKEND values without echoing raw values", () => {
   }
 });
 
-it("rejects S3 settings when STORAGE_BACKEND is absent or local", () => {
+it("rejects S3 settings when STORAGE_BACKEND is local", () => {
   assert.throws(
     () =>
       resolveStorageRuntimeConfig({
+        [STORAGE_BACKEND_ENV]: "local",
         [STORAGE_S3_BUCKET_ENV]: "lumen-pilot-private",
       }),
     /STORAGE_BACKEND must be "s3" when S3 settings are present/,
@@ -264,17 +294,24 @@ it("validates required S3 settings and optional timeouts fail-fast", () => {
 it("keeps local runtime allocation-free and preserves default route/worker options", () => {
   let factoryCalls = 0;
   const runtime = createStorageRuntime({
-    env: {},
+    env: { [STORAGE_BACKEND_ENV]: "local" },
     createClient: () => {
       factoryCalls += 1;
       return createFakeSharedClient().client;
     },
   });
   assert.equal(runtime.backend, "local");
+  assert.equal(runtime.hasS3Destinations, false);
   assert.equal(factoryCalls, 0);
-  assert.deepEqual(mediaRouteStorageOptions(runtime), {});
-  assert.deepEqual(browserMediaRouteStorageOptions(runtime), {});
-  assert.deepEqual(workerStorageOptions(runtime), {});
+  assert.deepEqual(mediaRouteStorageOptions(runtime), {
+    storageRuntime: runtime,
+  });
+  assert.deepEqual(browserMediaRouteStorageOptions(runtime), {
+    storageRuntime: runtime,
+  });
+  assert.deepEqual(workerStorageOptions(runtime), {
+    storageRuntime: runtime,
+  });
   runtime.close();
 });
 
@@ -296,25 +333,156 @@ it("shares one SDK client across S3 adapters, bounds worker concurrency to 1, an
   assert.equal(runtime.backend, "s3");
   assert.equal(factoryCalls, 1);
   assert.equal(runtime.workerConcurrency, 1);
-  assert.equal(runtime.remoteIoTimeoutMs, 20000);
+  const resolved = runtime.resolveDestination(runtime.defaultDestinationId);
+  assert.equal(resolved.backend, "s3");
+  if (resolved.backend === "s3") {
+    assert.equal(resolved.remoteIoTimeoutMs, 20000);
+    assert.equal(resolved.publicationTimeoutMs, 110000);
+  }
 
-  const mediaOpts = mediaRouteStorageOptions(runtime);
-  assert.equal(mediaOpts.originalPublisher, runtime.originalPublisher);
-  assert.equal(mediaOpts.objectReader, runtime.objectReader);
-  assert.equal(mediaOpts.publicationTimeoutMs, 110000);
-
-  const browserOpts = browserMediaRouteStorageOptions(runtime);
-  assert.equal(browserOpts.objectReader, runtime.objectReader);
-
-  const workerOpts = workerStorageOptions(runtime);
-  assert.equal(workerOpts.objectReader, runtime.objectReader);
-  assert.equal(workerOpts.outputPublisher, runtime.outputPublisher);
-  assert.equal(workerOpts.concurrency, 1);
-  assert.equal(workerOpts.remoteIoTimeoutMs, 20000);
+  assert.deepEqual(mediaRouteStorageOptions(runtime), {
+    storageRuntime: runtime,
+  });
+  assert.deepEqual(browserMediaRouteStorageOptions(runtime), {
+    storageRuntime: runtime,
+  });
+  assert.deepEqual(workerStorageOptions(runtime), {
+    storageRuntime: runtime,
+    concurrency: 1,
+  });
 
   runtime.close();
   runtime.close();
   assert.equal(fake.getDestroyCount(), 1);
+});
+
+it("derives distinct implicit destination IDs when bucket or local path changes so pinned rows never retarget silently", () => {
+  const bucketA = createStorageRuntime({
+    env: {
+      [STORAGE_S3_BUCKET_ENV]: "bucket-alpha",
+      [STORAGE_S3_REGION_ENV]: "us-east-1",
+      [STORAGE_S3_EXPECTED_BUCKET_OWNER_ENV]: "123456789012",
+    },
+    createClient: () => createFakeSharedClient().client,
+  });
+  const bucketB = createStorageRuntime({
+    env: {
+      [STORAGE_S3_BUCKET_ENV]: "bucket-beta",
+      [STORAGE_S3_REGION_ENV]: "us-east-1",
+      [STORAGE_S3_EXPECTED_BUCKET_OWNER_ENV]: "123456789012",
+    },
+    createClient: () => createFakeSharedClient().client,
+  });
+  assert.notEqual(bucketA.defaultDestinationId, bucketB.defaultDestinationId);
+  assert.throws(
+    () => bucketB.resolveDestination(bucketA.defaultDestinationId),
+    UnconfiguredStorageDestinationError,
+  );
+
+  // Explicit multi-destination config keeps bucket-alpha readable while switching default to bucket-beta.
+  const migrated = createStorageRuntime({
+    env: {
+      [STORAGE_DEFAULT_DESTINATION_ID_ENV]: bucketB.defaultDestinationId,
+      [STORAGE_LEGACY_DESTINATION_ID_ENV]: bucketA.defaultDestinationId,
+      [STORAGE_DESTINATIONS_ENV]: JSON.stringify({
+        [bucketA.defaultDestinationId]: {
+          backend: "s3",
+          bucket: "bucket-alpha",
+          region: "us-east-1",
+          expectedBucketOwner: "123456789012",
+        },
+        [bucketB.defaultDestinationId]: {
+          backend: "s3",
+          bucket: "bucket-beta",
+          region: "us-east-1",
+          expectedBucketOwner: "123456789012",
+        },
+      }),
+    },
+    createClient: () => createFakeSharedClient().client,
+  });
+  assert.equal(
+    migrated.resolveDestination(bucketA.defaultDestinationId).id,
+    bucketA.defaultDestinationId,
+  );
+  assert.equal(migrated.resolveDestination(null).id, bucketA.defaultDestinationId);
+
+  const localA = resolveStorageRuntimeConfig({
+    [STORAGE_BACKEND_ENV]: "local",
+    STORAGE_BASE_DIR: "/tmp/lumen-a",
+  });
+  const localB = resolveStorageRuntimeConfig({
+    [STORAGE_BACKEND_ENV]: "local",
+    STORAGE_BASE_DIR: "/tmp/lumen-b",
+  });
+  assert.notEqual(localA.defaultDestinationId, localB.defaultDestinationId);
+
+  bucketA.close();
+  bucketB.close();
+  migrated.close();
+});
+
+it("enforces worker concurrency 1 whenever any destination is S3 and rejects invalid multi-destination configs", () => {
+  const mixedLocalDefault = createStorageRuntime({
+    env: {
+      [STORAGE_BACKEND_ENV]: "local",
+      [STORAGE_DEFAULT_DESTINATION_ID_ENV]: "local-main",
+      [STORAGE_LEGACY_DESTINATION_ID_ENV]: "local-main",
+      [STORAGE_DESTINATIONS_ENV]: JSON.stringify({
+        "local-main": { backend: "local" },
+        "s3-customer": {
+          backend: "s3",
+          bucket: "customer-bucket",
+          region: "us-west-2",
+          expectedBucketOwner: "123456789012",
+        },
+      }),
+    },
+    createClient: () => createFakeSharedClient().client,
+  });
+  assert.equal(mixedLocalDefault.backend, "local");
+  assert.equal(mixedLocalDefault.hasS3Destinations, true);
+  assert.equal(mixedLocalDefault.workerConcurrency, 1);
+  assert.equal(workerStorageOptions(mixedLocalDefault).concurrency, 1);
+  mixedLocalDefault.close();
+
+  // Default cannot be local without explicit STORAGE_BACKEND=local.
+  assert.throws(
+    () =>
+      resolveStorageRuntimeConfig({
+        [STORAGE_DEFAULT_DESTINATION_ID_ENV]: "local-main",
+        [STORAGE_DESTINATIONS_ENV]: JSON.stringify({
+          "local-main": { backend: "local" },
+        }),
+      }),
+    /STORAGE_BACKEND is "local"/,
+  );
+  // Unknown legacy destination fails fast.
+  assert.throws(
+    () =>
+      resolveStorageRuntimeConfig({
+        ...validS3Env,
+        [STORAGE_LEGACY_DESTINATION_ID_ENV]: "missing-legacy",
+      }),
+    /STORAGE_LEGACY_DESTINATION_ID/,
+  );
+  // Cannot mix single-destination S3 env vars with STORAGE_DESTINATIONS.
+  assert.throws(
+    () =>
+      resolveStorageRuntimeConfig({
+        ...validS3Env,
+        [STORAGE_DEFAULT_DESTINATION_ID_ENV]: "s3-main",
+        [STORAGE_DESTINATIONS_ENV]: JSON.stringify({
+          "s3-main": {
+            backend: "s3",
+            bucket: "b1",
+            region: "us-east-1",
+            expectedBucketOwner: "123456789012",
+          },
+        }),
+      }),
+    /cannot be combined/,
+  );
 });
 
 it("configures shared S3Client with no retries, no redirects, and enforceable timeouts", async () => {

@@ -47,6 +47,7 @@ async function fileExistsOnDisk(filePath: string): Promise<boolean> {
   }
 }
 process.env.STORAGE_BASE_DIR = TEST_STORAGE_DIR;
+process.env.STORAGE_BACKEND = "local";
 
 describe("FFmpeg Thumbnail Generation Suite (Milestone 3.4)", () => {
   describe("1. Unit Tests — Helper Functions", () => {
@@ -1099,12 +1100,16 @@ describe("FFmpeg Thumbnail Generation Suite (Milestone 3.4)", () => {
       );
       thumbnailSizeBytes = (await stat(thumbDiskPath)).size;
 
+      const storageDestinationId = (
+        await import("../../shared/storage/storage-runtime.js")
+      ).resolveStorageRuntimeConfig().defaultDestinationId;
+
       await pool.query(
         `INSERT INTO media_assets (
            id, project_id, original_filename, mime_type, file_size_bytes, uploaded_bytes,
-           storage_key, duration_seconds, status
-         ) VALUES ($1, $2, 'thumb_api.mp4', 'video/mp4', 48796, 48796, $3, 1.0, 'ready');`,
-        [assetId, projectId, storageKey],
+           storage_key, storage_destination_id, duration_seconds, status
+         ) VALUES ($1, $2, 'thumb_api.mp4', 'video/mp4', 48796, 48796, $3, $4, 1.0, 'ready');`,
+        [assetId, projectId, storageKey, storageDestinationId],
       );
 
       const jobId = uuidv7();
@@ -1118,14 +1123,14 @@ describe("FFmpeg Thumbnail Generation Suite (Milestone 3.4)", () => {
       await pool.query(
         `INSERT INTO media_outputs (
            id, media_asset_id, processing_job_id, output_type, logical_key,
-           version, is_current, storage_key, mime_type, file_size_bytes,
+           version, is_current, storage_key, storage_destination_id, mime_type, file_size_bytes,
            width, height, metadata, created_at
          ) VALUES (
            $1, $2, $3, 'thumbnail', 'thumbnail_default',
-           1, true, $4, 'image/jpeg', $5,
+           1, true, $4, $5, 'image/jpeg', $6,
            320, 240, '{"offset_seconds": 0.1}'::jsonb, NOW()
          );`,
-        [uuidv7(), assetId, jobId, thumbStorageKey, thumbnailSizeBytes],
+        [uuidv7(), assetId, jobId, thumbStorageKey, storageDestinationId, thumbnailSizeBytes],
       );
     });
 

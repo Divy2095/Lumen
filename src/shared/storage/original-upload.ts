@@ -1,12 +1,21 @@
 export const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+export const STORAGE_DESTINATION_ID_PATTERN =
+  /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+export function isValidStorageDestinationId(value: unknown): value is string {
+  return (
+    typeof value === "string" && STORAGE_DESTINATION_ID_PATTERN.test(value)
+  );
+}
 
 export interface ClaimedUploadIntent {
   assetId: string;
   projectId: string;
   claimId: string;
   storageKey: string;
+  storageDestinationId?: string | null | undefined;
   fileSizeBytes: number;
   expectedSha256: string;
 }
@@ -78,14 +87,25 @@ export function expectedClaimStorageKey(
 export function isValidClaimedUploadIntent(
   intent: ClaimedUploadIntent,
 ): boolean {
+  if (
+    !intent ||
+    typeof intent !== "object" ||
+    typeof intent.projectId !== "string" ||
+    typeof intent.assetId !== "string" ||
+    typeof intent.claimId !== "string" ||
+    typeof intent.storageKey !== "string" ||
+    typeof intent.expectedSha256 !== "string"
+  ) {
+    return false;
+  }
+  if (
+    intent.storageDestinationId !== undefined &&
+    intent.storageDestinationId !== null &&
+    !isValidStorageDestinationId(intent.storageDestinationId)
+  ) {
+    return false;
+  }
   return (
-    Boolean(intent) &&
-    typeof intent === "object" &&
-    typeof intent.projectId === "string" &&
-    typeof intent.assetId === "string" &&
-    typeof intent.claimId === "string" &&
-    typeof intent.storageKey === "string" &&
-    typeof intent.expectedSha256 === "string" &&
     UUID_PATTERN.test(intent.projectId) &&
     UUID_PATTERN.test(intent.assetId) &&
     UUID_PATTERN.test(intent.claimId) &&

@@ -10,16 +10,17 @@ import fp from "fastify-plugin";
 import { buildApp } from "../../app.js";
 import { hashSha256 } from "../../shared/crypto.js";
 import { defaultStorageService, LocalStorageService } from "../../shared/storage/local-storage.service.js";
+import {
+  createStorageRuntime,
+  mediaRouteStorageOptions,
+} from "../../shared/storage/storage-runtime.js";
 import { TestPool } from "../../test/db-guard.js";
 import { readTestMigrationPlan } from "../../test/migration-plan.js";
 import { removeTestStorage, testStorageDirectory } from "../../test/test-environment.js";
 import { mediaRoutes } from "./media.route.js";
 import { MediaService } from "./media.service.js";
 import { InvalidStateTransitionError } from "./media.types.js";
-import {
-  createLocalOriginalUploadVerifier,
-  recoverClaimedUpload,
-} from "./upload-publication.js";
+import { recoverClaimedUpload } from "./upload-publication.js";
 
 const bytes = Buffer.from("000000106674797069736f6d00000000", "hex");
 
@@ -116,6 +117,9 @@ it("005 schema-level upgrade retains legacy assets and their stored original", a
       row: { ...row, upload_claim_id: null, upload_claim_deadline_at: null },
     })));
     assert.deepEqual(await readFile(join(dir, "original.mp4")), bytes);
+    for (const entry of plan.slice(5)) await client.query(entry.up);
+    const after008 = await client.query("SELECT to_jsonb(a) AS row FROM media_assets a ORDER BY id");
+    assert.ok(after008.rows.every(({ row }) => row.storage_destination_id === null));
     const service = new MediaService(client as unknown as TestPool);
     const pending = legacy.rows.find(row => row.original_filename === "pending.mp4");
     assert.equal((await service.claimUploadToken(pending.id, token)).claimed, true);
@@ -155,7 +159,10 @@ function adapt(pool: TestPool, onQuery?: Fault, onClientQuery?: Fault): TestPool
 async function fixture(t: TestContext) {
   const dir = testStorageDirectory(`claim-http-${randomUUID()}`);
   const previous = process.env.STORAGE_BASE_DIR;
+  const previousBackend = process.env.STORAGE_BACKEND;
   process.env.STORAGE_BASE_DIR = dir;
+  process.env.STORAGE_BACKEND = "local";
+  const runtime = createStorageRuntime();
   const observer = new TestPool({ statement_timeout: 6000 });
   const pools = [observer];
   const apps: ReturnType<typeof buildApp>[] = [];
@@ -175,14 +182,17 @@ async function fixture(t: TestContext) {
       try {
         await Promise.all(pools.map(pool => pool.end()));
       } finally {
+        runtime.close();
         if (previous === undefined) delete process.env.STORAGE_BASE_DIR;
         else process.env.STORAGE_BASE_DIR = previous;
+        if (previousBackend === undefined) delete process.env.STORAGE_BACKEND;
+        else process.env.STORAGE_BACKEND = previousBackend;
         await removeTestStorage(dir);
       }
     }
   });
   const { projectId } = ids = await project(observer);
-  const service = new MediaService(observer);
+  const service = new MediaService(observer, runtime);
   const register = async () => {
     const result = await service.registerMedia(projectId, {
       original_filename: "fixture.mp4", mime_type: "video/mp4", file_size_bytes: bytes.length,
@@ -202,7 +212,7 @@ async function fixture(t: TestContext) {
       scope.decorate("db", db);
       scope.decorate("authenticateApiKey", async () => {});
     }));
-    server.register(mediaRoutes);
+    server.register(mediaRoutes, mediaRouteStorageOptions(runtime));
     await server.ready();
     return server;
   };
@@ -224,7 +234,7 @@ async function fixture(t: TestContext) {
       assert.ok(events.rows.every(row => row.event_type === "processing_job.created" && row.published_at === null));
     }
   };
-  return { dir, observer, service, register, pool, app, snapshot, work };
+  return { dir, runtime, observer, service, register, pool, app, snapshot, work };
 }
 
 it("recovers a verified original from a fresh connection without duplicating jobs", async (t) => {
@@ -232,10 +242,11 @@ it("recovers a verified original from a fresh connection without duplicating job
   const asset = await f.register();
   const claimed = await f.service.claimUploadToken(asset.id, asset.upload_token);
   assert.ok(claimed.claimed);
-  const { id: assetId, projectId, claimId, storageKey, fileSizeBytes } = claimed.asset;
+  const { id: assetId, projectId, claimId, storageKey, storageDestinationId, fileSizeBytes } = claimed.asset;
+  assert.equal(storageDestinationId, f.runtime.defaultDestinationId);
   const target = { projectId, assetId, claimId };
   const expectedSha256 = createHash("sha256").update(bytes).digest("hex");
-  const intent = { ...target, storageKey, fileSizeBytes, expectedSha256 };
+  const intent = { ...target, storageKey, storageDestinationId, fileSizeBytes, expectedSha256 };
   assert.deepEqual(await f.service.recordUploadExpectedSha256(intent), { recorded: true });
   await assert.rejects(
     f.observer.query("UPDATE media_assets SET upload_expected_sha256=$2 WHERE id=$1", [assetId, "f".repeat(64)]),
@@ -245,21 +256,24 @@ it("recovers a verified original from a fresh connection without duplicating job
     f.observer.query("UPDATE media_assets SET storage_key=$2 WHERE id=$1", [assetId, "different.mp4"]),
     { code: "23514" },
   );
+  await assert.rejects(
+    f.observer.query("UPDATE media_assets SET storage_destination_id=$2 WHERE id=$1", [assetId, "other-dest"]),
+    { code: "23514" },
+  );
 
   const filePath = defaultStorageService.resolvePath(storageKey);
   await mkdir(dirname(filePath), { recursive: true });
   await writeFile(filePath, bytes, { flag: "wx" });
   await f.work(assetId, 0);
 
-  const recovery = new MediaService(f.pool());
-  const competingRecovery = new MediaService(f.pool());
-  const verifier = createLocalOriginalUploadVerifier(defaultStorageService);
+  const recovery = new MediaService(f.pool(), f.runtime);
+  const competingRecovery = new MediaService(f.pool(), f.runtime);
   const outcomes = await Promise.all([
-    recoverClaimedUpload(recovery, verifier, target),
-    recoverClaimedUpload(competingRecovery, verifier, target),
+    recoverClaimedUpload(recovery, f.runtime, target),
+    recoverClaimedUpload(competingRecovery, f.runtime, target),
   ]);
   assert.deepEqual(outcomes.map(result => result.outcome).sort(), ["already_ready", "recovered"]);
-  assert.equal((await recoverClaimedUpload(recovery, verifier, target)).outcome, "already_ready");
+  assert.equal((await recoverClaimedUpload(recovery, f.runtime, target)).outcome, "already_ready");
   assert.equal((await f.snapshot(assetId)).status, "ready");
   assert.deepEqual(await readFile(filePath), bytes);
   await f.work(assetId, 2);
@@ -313,7 +327,7 @@ it("two HTTP uploads contend on one token and only the winner opens a writer", {
   const resume = Promise.withResolvers<void>();
   const pause: Fault = async (query, sql, values) => {
     const result = await query(sql, values);
-    if (sql.includes("RETURNING id, project_id, file_size_bytes, storage_key, upload_claim_id") &&
+    if (sql.includes("RETURNING id, project_id, file_size_bytes, storage_key, storage_destination_id, upload_claim_id") &&
         values?.[0] === asset.id && result.rowCount === 1) {
       winner.resolve(result.rows[0].upload_claim_id);
       await resume.promise;
@@ -423,7 +437,7 @@ it("committed claim with simulated lost acknowledgement opens no writer", async 
   const writers = t.mock.method(defaultStorageService, "createTempWriteStream");
   const app = await f.app(adapt(f.pool(), async (query, sql, values) => {
     const result = await query(sql, values);
-    if (sql.includes("RETURNING id, project_id, file_size_bytes, storage_key, upload_claim_id") &&
+    if (sql.includes("RETURNING id, project_id, file_size_bytes, storage_key, storage_destination_id, upload_claim_id") &&
         values?.[0] === asset.id && result.rowCount === 1) {
       assert.equal((await f.snapshot(asset.id)).upload_claim_id, result.rows[0].upload_claim_id);
       throw new Error("simulated lost claim reply after PostgreSQL commit");

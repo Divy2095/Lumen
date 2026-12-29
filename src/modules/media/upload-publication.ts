@@ -8,6 +8,7 @@ import type { StorageService } from "../../shared/storage/local-storage.service.
 import {
   expectedClaimStorageKey,
   isValidClaimedUploadIntent,
+  isValidStorageDestinationId,
   SHA256_HEX_PATTERN,
   UUID_PATTERN,
   type ClaimedUploadIntent,
@@ -25,6 +26,7 @@ import {
 export {
   expectedClaimStorageKey,
   isValidClaimedUploadIntent,
+  isValidStorageDestinationId,
   SHA256_HEX_PATTERN,
   UUID_PATTERN,
   type ClaimedUploadIntent,
@@ -299,6 +301,21 @@ export async function verifyOriginalWithIntent(
   }
 }
 
+export interface OriginalVerifierResolver {
+  resolveDestination(destinationId: string | null | undefined): {
+    originalPublisher: OriginalUploadVerifier;
+  };
+}
+
+function isVerifierResolver(
+  verifier: OriginalUploadVerifier | OriginalVerifierResolver,
+): verifier is OriginalVerifierResolver {
+  return (
+    typeof (verifier as OriginalVerifierResolver).resolveDestination ===
+    "function"
+  );
+}
+
 /**
  * Repeatable, persisted-intent recovery for a claimed original upload.
  * Uses no in-memory state, never deletes objects, never transitions expired
@@ -306,7 +323,7 @@ export async function verifyOriginalWithIntent(
  */
 export async function recoverClaimedUpload(
   mediaService: ClaimedUploadRecoveryPort,
-  verifier: OriginalUploadVerifier,
+  verifierOrResolver: OriginalUploadVerifier | OriginalVerifierResolver,
   target: ClaimedUploadRecoveryTarget,
 ): Promise<UploadRecoveryOutcome> {
   if (
@@ -348,6 +365,30 @@ export async function recoverClaimedUpload(
     }
     case "uploading":
       break;
+  }
+
+  let verifier: OriginalUploadVerifier;
+  if (isVerifierResolver(verifierOrResolver)) {
+    try {
+      verifier = verifierOrResolver.resolveDestination(
+        state.intent.storageDestinationId ?? null,
+      ).originalPublisher;
+    } catch {
+      return {
+        outcome: state.claimActive
+          ? "object_unavailable"
+          : "expired_object_unavailable",
+      };
+    }
+  } else {
+    if (typeof state.intent.storageDestinationId === "string") {
+      return {
+        outcome: state.claimActive
+          ? "object_unavailable"
+          : "expired_object_unavailable",
+      };
+    }
+    verifier = verifierOrResolver;
   }
 
   const verification = await verifyOriginalWithIntent(verifier, state.intent);

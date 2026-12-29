@@ -22,7 +22,10 @@ it(
   { timeout: 60000 },
   async () => {
     const directory = testStorageDirectory("pipeline");
+    const previousStorage = process.env.STORAGE_BASE_DIR;
+    const previousBackend = process.env.STORAGE_BACKEND;
     process.env.STORAGE_BASE_DIR = directory;
+    process.env.STORAGE_BACKEND = "local";
     const db = new TestPool();
     const queueName = `pipeline-${uuidv7()}`;
     const queue = createMediaQueue(queueName);
@@ -177,6 +180,10 @@ it(
       await app.close();
       await db.end();
       await removeTestStorage(directory);
+      if (previousStorage === undefined) delete process.env.STORAGE_BASE_DIR;
+      else process.env.STORAGE_BASE_DIR = previousStorage;
+      if (previousBackend === undefined) delete process.env.STORAGE_BACKEND;
+      else process.env.STORAGE_BACKEND = previousBackend;
     }
   },
 );

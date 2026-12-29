@@ -28,7 +28,9 @@ for (const withRenditions of [false, true]) it(
   async () => {
     const directory = testStorageDirectory(withRenditions ? "browser-rendition" : "browser-media");
     const previousStorage = process.env.STORAGE_BASE_DIR;
+    const previousBackend = process.env.STORAGE_BACKEND;
     process.env.STORAGE_BASE_DIR = directory;
+    process.env.STORAGE_BACKEND = "local";
     const db = new TestPool();
     const queueName = `browser-${randomUUID()}`;
     const queue = createMediaQueue(queueName);
@@ -315,6 +317,8 @@ for (const withRenditions of [false, true]) it(
       await removeTestStorage(directory);
       if (previousStorage === undefined) delete process.env.STORAGE_BASE_DIR;
       else process.env.STORAGE_BASE_DIR = previousStorage;
+      if (previousBackend === undefined) delete process.env.STORAGE_BACKEND;
+      else process.env.STORAGE_BACKEND = previousBackend;
     }
   },
 );

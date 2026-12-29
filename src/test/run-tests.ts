@@ -53,6 +53,7 @@ const safe = new Set([
   "shared/storage/s3-object-reader.test.ts",
   "shared/storage/s3-original-storage.test.ts",
   "shared/storage/s3-output-storage.test.ts",
+  "shared/storage/storage-destination.test.ts",
   "shared/storage/storage-runtime.test.ts",
   "shared/storage/temp-inventory.test.ts",
   "workers/job-lease.test.ts",

@@ -14,10 +14,11 @@ export async function readTestMigrationPlan(
     "005_upload_claims.sql",
     "006_optional_account_email.sql",
     "007_upload_expected_checksum.sql",
+    "008_storage_destinations.sql",
   ];
   if (names.join(",") !== expected.join(","))
     throw new Error(
-      "Test migration plan requires review: expected migrations 001 through 007 only",
+      "Test migration plan requires review: expected migrations 001 through 008 only",
     );
   return await Promise.all(
     names.map(async (name) => {

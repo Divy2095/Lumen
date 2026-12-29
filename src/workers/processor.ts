@@ -30,6 +30,10 @@ import {
 } from "../shared/storage/local-storage.service.js";
 import type { ObjectStorageReader } from "../shared/storage/object-reader.js";
 import {
+  UnconfiguredStorageDestinationError,
+  type StorageRuntime,
+} from "../shared/storage/storage-runtime.js";
+import {
   computeFileSha256AndVerifySize,
   isValidOutputArtifactIntent,
   type OutputArtifactIntent,
@@ -60,6 +64,7 @@ export interface ProcessJobOptions {
   ffprobeService?: FFprobeService | undefined;
   ffmpegService?: FFmpegService | undefined;
   transcodingService?: TranscodingService | undefined;
+  storageRuntime?: StorageRuntime | undefined;
   storageService?: StorageService | undefined;
   objectReader?: ObjectStorageReader | undefined;
   outputPublisher?: OutputArtifactPublisher | undefined;
@@ -68,6 +73,94 @@ export interface ProcessJobOptions {
   onBeforeCompletionCommit?:
     | ((client: PoolClient) => Promise<void>)
     | undefined;
+}
+
+interface ResolvedJobStorageTarget {
+  destinationId: string | null;
+  localStorage: StorageService;
+  scratchStorage: StorageService;
+  objectReader?: ObjectStorageReader | undefined;
+  outputPublisher?: OutputArtifactPublisher | undefined;
+  remoteIoTimeoutMs?: number | undefined;
+}
+
+function resolveJobStorageTarget(
+  options: ProcessJobOptions,
+  storageDestinationId: string | null,
+): ResolvedJobStorageTarget {
+  if (options.storageRuntime) {
+    const dest = options.storageRuntime.resolveDestination(storageDestinationId);
+    if (dest.backend === "s3") {
+      return {
+        destinationId: dest.id,
+        localStorage: options.storageService ?? defaultStorageService,
+        scratchStorage: options.storageService ?? dest.scratchStorage,
+        objectReader: dest.objectReader,
+        outputPublisher: dest.outputPublisher,
+        remoteIoTimeoutMs: dest.remoteIoTimeoutMs,
+      };
+    }
+    const local = options.storageService ?? dest.localStorage;
+    return {
+      destinationId: dest.id,
+      localStorage: local,
+      scratchStorage: local,
+    };
+  }
+  if (typeof storageDestinationId === "string") {
+    throw new UnconfiguredStorageDestinationError(storageDestinationId);
+  }
+  const local = options.storageService ?? defaultStorageService;
+  return {
+    destinationId: null,
+    localStorage: local,
+    scratchStorage: local,
+    objectReader: options.objectReader,
+    outputPublisher: options.outputPublisher,
+    remoteIoTimeoutMs: options.remoteIoTimeoutMs,
+  };
+}
+
+async function acquireJobSourceFile(input: {
+  target: ResolvedJobStorageTarget;
+  assetId: string;
+  storageKey: string;
+  mimeType: string | undefined;
+  fileSizeBytes: string | number | undefined;
+  uploadExpectedSha256: string | null | undefined;
+  leaseDurationMs: number;
+  remainingLeaseMs: number;
+  maxSourceBytes: number | undefined;
+  signals: readonly (AbortSignal | undefined)[];
+  tempPrefix: string;
+}): Promise<{ filePath: string; materialized: boolean }> {
+  if (input.target.objectReader) {
+    const timeoutMs = computeRemoteIoTimeoutMs({
+      leaseDurationMs: input.leaseDurationMs,
+      remainingLeaseMs: input.remainingLeaseMs,
+      configuredTimeoutMs: input.target.remoteIoTimeoutMs,
+    });
+    const materializedSource = await materializeSourceObject({
+      objectReader: input.target.objectReader,
+      storage: input.target.scratchStorage,
+      storageKey: input.storageKey,
+      expectedMimeType: input.mimeType ?? "",
+      expectedSizeBytes: parseExpectedSizeBytes(input.fileSizeBytes),
+      expectedSha256: parseExpectedSha256(input.uploadExpectedSha256),
+      maxSourceBytes: input.maxSourceBytes ?? DEFAULT_MAX_SOURCE_BYTES,
+      timeoutMs,
+      signals: input.signals,
+      tempPrefix: input.tempPrefix,
+    });
+    return { filePath: materializedSource.filePath, materialized: true };
+  }
+  const filePath = input.target.localStorage.resolvePath(input.storageKey);
+  if (!(await input.target.localStorage.fileExists(filePath))) {
+    throw new Error(
+      `Media file not found at storage path for asset "${input.assetId}"`,
+    );
+  }
+  return { filePath, materialized: false };
 }
 
 /**
@@ -275,25 +368,21 @@ export async function processJob(
           );
 
           if (data.operation === "extract_metadata") {
-            const objectReader = options.objectReader;
             const assetRes = await db.query<{
               id: string;
               project_id: string;
               storage_key: string;
+              storage_destination_id?: string | null;
               status: string;
               transcoding_config: TranscodingConfig | null;
               mime_type?: string;
               file_size_bytes?: string | number;
               upload_expected_sha256?: string | null;
             }>(
-              objectReader
-                ? `SELECT id, project_id, storage_key, status, transcoding_config,
-                          mime_type, file_size_bytes, upload_expected_sha256
-                   FROM media_assets
-                   WHERE id = $1 AND project_id = $2;`
-                : `SELECT id, project_id, storage_key, status, transcoding_config
-                   FROM media_assets
-                   WHERE id = $1 AND project_id = $2;`,
+              `SELECT id, project_id, storage_key, storage_destination_id, status, transcoding_config,
+                      mime_type, file_size_bytes, upload_expected_sha256
+               FROM media_assets
+               WHERE id = $1 AND project_id = $2;`,
               [data.mediaAssetId, data.projectId],
             );
 
@@ -304,57 +393,39 @@ export async function processJob(
               );
             }
 
-            const storage = options.storageService ?? defaultStorageService;
+            const target = resolveJobStorageTarget(
+              options,
+              asset.storage_destination_id ?? null,
+            );
             const ffprobe = options.ffprobeService ?? defaultFFprobeService;
+            const source = await acquireJobSourceFile({
+              target,
+              assetId: data.mediaAssetId,
+              storageKey: asset.storage_key,
+              mimeType: asset.mime_type,
+              fileSizeBytes: asset.file_size_bytes,
+              uploadExpectedSha256: asset.upload_expected_sha256,
+              leaseDurationMs,
+              remainingLeaseMs:
+                claimStartedAt + leaseDurationMs - performance.now(),
+              maxSourceBytes: options.maxSourceBytes,
+              signals: [options.signal],
+              tempPrefix: "src_meta",
+            });
             let metadata: Awaited<ReturnType<FFprobeService["probe"]>>;
-
-            if (objectReader) {
-              const expectedSizeBytes = parseExpectedSizeBytes(
-                asset.file_size_bytes,
-              );
-              const expectedSha256 = parseExpectedSha256(
-                asset.upload_expected_sha256,
-              );
-              const timeoutMs = computeRemoteIoTimeoutMs({
-                leaseDurationMs,
-                remainingLeaseMs:
-                  claimStartedAt + leaseDurationMs - performance.now(),
-                configuredTimeoutMs: options.remoteIoTimeoutMs,
-              });
-              const materializedSource = await materializeSourceObject({
-                objectReader,
-                storage,
-                storageKey: asset.storage_key,
-                expectedMimeType: asset.mime_type ?? "",
-                expectedSizeBytes,
-                expectedSha256,
-                maxSourceBytes:
-                  options.maxSourceBytes ?? DEFAULT_MAX_SOURCE_BYTES,
-                timeoutMs,
-                signals: [options.signal],
-                tempPrefix: "src_meta",
-              });
-              try {
-                metadata = await ffprobe.probe(materializedSource.filePath);
-              } finally {
-                await storage
-                  .unlinkFile(materializedSource.filePath)
+            try {
+              metadata = await ffprobe.probe(source.filePath);
+            } finally {
+              if (source.materialized) {
+                await target.scratchStorage
+                  .unlinkFile(source.filePath)
                   .catch(() => {});
               }
-              if (options.signal?.aborted) {
-                throw new RetryProcessingError(
-                  "Worker cancelled before metadata completion",
-                );
-              }
-            } else {
-              const filePath = storage.resolvePath(asset.storage_key);
-              const exists = await storage.fileExists(filePath);
-              if (!exists) {
-                throw new Error(
-                  `Media file not found at storage path for asset "${data.mediaAssetId}"`,
-                );
-              }
-              metadata = await ffprobe.probe(filePath);
+            }
+            if (source.materialized && options.signal?.aborted) {
+              throw new RetryProcessingError(
+                "Worker cancelled before metadata completion",
+              );
             }
 
             // Resolve requested transcoding profiles using the corrected resolver
@@ -557,26 +628,21 @@ export async function processJob(
             }
           } else if (data.operation === "generate_thumbnail") {
             // Real FFmpeg thumbnail generation
-            const objectReader = options.objectReader;
-            const outputPublisher = options.outputPublisher;
             const assetRes = await db.query<{
               id: string;
               project_id: string;
               storage_key: string;
+              storage_destination_id?: string | null;
               duration_seconds: string | null;
               status: string;
               mime_type?: string;
               file_size_bytes?: string | number;
               upload_expected_sha256?: string | null;
             }>(
-              objectReader
-                ? `SELECT id, project_id, storage_key, duration_seconds, status,
-                          mime_type, file_size_bytes, upload_expected_sha256
-                   FROM media_assets
-                   WHERE id = $1 AND project_id = $2;`
-                : `SELECT id, project_id, storage_key, duration_seconds, status
-                   FROM media_assets
-                   WHERE id = $1 AND project_id = $2;`,
+              `SELECT id, project_id, storage_key, storage_destination_id, duration_seconds, status,
+                      mime_type, file_size_bytes, upload_expected_sha256
+               FROM media_assets
+               WHERE id = $1 AND project_id = $2;`,
               [data.mediaAssetId, data.projectId],
             );
 
@@ -587,47 +653,28 @@ export async function processJob(
               );
             }
 
-            const storage = options.storageService ?? defaultStorageService;
-            let inputFilePath: string;
-            let materializedSourcePath: string | undefined;
-
-            if (objectReader) {
-              const expectedSizeBytes = parseExpectedSizeBytes(
-                asset.file_size_bytes,
-              );
-              const expectedSha256 = parseExpectedSha256(
-                asset.upload_expected_sha256,
-              );
-              const timeoutMs = computeRemoteIoTimeoutMs({
-                leaseDurationMs,
-                remainingLeaseMs:
-                  claimStartedAt + leaseDurationMs - performance.now(),
-                configuredTimeoutMs: options.remoteIoTimeoutMs,
-              });
-              const materializedSource = await materializeSourceObject({
-                objectReader,
-                storage,
-                storageKey: asset.storage_key,
-                expectedMimeType: asset.mime_type ?? "",
-                expectedSizeBytes,
-                expectedSha256,
-                maxSourceBytes:
-                  options.maxSourceBytes ?? DEFAULT_MAX_SOURCE_BYTES,
-                timeoutMs,
-                signals: [options.signal],
-                tempPrefix: "src_thumb",
-              });
-              materializedSourcePath = materializedSource.filePath;
-              inputFilePath = materializedSource.filePath;
-            } else {
-              inputFilePath = storage.resolvePath(asset.storage_key);
-              const exists = await storage.fileExists(inputFilePath);
-              if (!exists) {
-                throw new Error(
-                  `Media file not found at storage path for asset "${data.mediaAssetId}"`,
-                );
-              }
-            }
+            const target = resolveJobStorageTarget(
+              options,
+              asset.storage_destination_id ?? null,
+            );
+            const source = await acquireJobSourceFile({
+              target,
+              assetId: data.mediaAssetId,
+              storageKey: asset.storage_key,
+              mimeType: asset.mime_type,
+              fileSizeBytes: asset.file_size_bytes,
+              uploadExpectedSha256: asset.upload_expected_sha256,
+              leaseDurationMs,
+              remainingLeaseMs:
+                claimStartedAt + leaseDurationMs - performance.now(),
+              maxSourceBytes: options.maxSourceBytes,
+              signals: [options.signal],
+              tempPrefix: "src_thumb",
+            });
+            const inputFilePath = source.filePath;
+            let materializedSourcePath: string | undefined = source.materialized
+              ? source.filePath
+              : undefined;
 
             let tempThumbnailPath: string | undefined;
             const logicalKey = "thumbnail_default";
@@ -669,7 +716,7 @@ export async function processJob(
                 requestedOffset,
               );
 
-              tempThumbnailPath = storage.createTempFilePath("thumb");
+              tempThumbnailPath = target.scratchStorage.createTempFilePath("thumb");
               const ffmpeg = options.ffmpegService ?? defaultFFmpegService;
               const thumbResult = await ffmpeg.extractThumbnail(
                 inputFilePath,
@@ -677,10 +724,13 @@ export async function processJob(
                 seekSeconds,
               );
               if (materializedSourcePath) {
-                await storage.unlinkFile(materializedSourcePath).catch(() => {});
+                await target.scratchStorage
+                  .unlinkFile(materializedSourcePath)
+                  .catch(() => {});
                 materializedSourcePath = undefined;
               }
 
+              const outputPublisher = target.outputPublisher;
               if (outputPublisher) {
                 if (thumbResult.mimeType !== "image/jpeg") {
                   throw new Error("Thumbnail output mime type must be image/jpeg");
@@ -706,7 +756,7 @@ export async function processJob(
                   leaseDurationMs,
                   remainingLeaseMs:
                     claimStartedAt + leaseDurationMs - performance.now(),
-                  configuredTimeoutMs: options.remoteIoTimeoutMs,
+                  configuredTimeoutMs: target.remoteIoTimeoutMs,
                 });
                 const stagedThumbnailPath = tempThumbnailPath;
                 await runBoundedRemoteIo({
@@ -729,7 +779,10 @@ export async function processJob(
                   );
                 }
               } else {
-                await storage.commitFile(tempThumbnailPath, thumbnailStorageKey);
+                await target.localStorage.commitFile(
+                  tempThumbnailPath,
+                  thumbnailStorageKey,
+                );
                 published = true;
               }
               client = await db.connect();
@@ -781,11 +834,11 @@ export async function processJob(
                 `INSERT INTO media_outputs (
                    id, media_asset_id, processing_job_id, output_type, logical_key,
                    version, is_current, storage_key, mime_type, file_size_bytes,
-                   width, height, metadata, created_at
+                   width, height, metadata, storage_destination_id, created_at
                  ) VALUES (
                    $1, $2, $3, 'thumbnail', $4,
                    $5, true, $6, $7, $8,
-                   $9, $10, $11, NOW()
+                   $9, $10, $11, $12, NOW()
                  );`,
                 [
                   outputId,
@@ -802,6 +855,7 @@ export async function processJob(
                     offset_seconds: thumbResult.timestamp,
                     format: "jpeg",
                   }),
+                  target.destinationId,
                 ],
               );
 
@@ -863,7 +917,9 @@ export async function processJob(
                 }
               }
               if (published && !remotePublished && !commitAttempted) {
-                await storage.unlinkFile(thumbnailStorageKey).catch(() => {});
+                await target.localStorage
+                  .unlinkFile(thumbnailStorageKey)
+                  .catch(() => {});
               }
               if (commitAttempted) {
                 const uncertain = new RetryProcessingError("Thumbnail commit outcome unknown; retry delivery");
@@ -876,10 +932,12 @@ export async function processJob(
                 client?.release(transactionOpen);
               } finally {
                 if (tempThumbnailPath) {
-                  await storage.unlinkFile(tempThumbnailPath).catch(() => {});
+                  await target.scratchStorage
+                    .unlinkFile(tempThumbnailPath)
+                    .catch(() => {});
                 }
                 if (materializedSourcePath) {
-                  await storage
+                  await target.scratchStorage
                     .unlinkFile(materializedSourcePath)
                     .catch(() => {});
                 }
@@ -901,12 +959,11 @@ export async function processJob(
               );
             }
 
-            const objectReader = options.objectReader;
-            const outputPublisher = options.outputPublisher;
             const assetRes = await db.query<{
               id: string;
               project_id: string;
               storage_key: string;
+              storage_destination_id?: string | null;
               status: string;
               audio_codec: string | null;
               metadata: any;
@@ -914,14 +971,10 @@ export async function processJob(
               file_size_bytes?: string | number;
               upload_expected_sha256?: string | null;
             }>(
-              objectReader
-                ? `SELECT id, project_id, storage_key, status, audio_codec, metadata,
-                          mime_type, file_size_bytes, upload_expected_sha256
-                   FROM media_assets
-                   WHERE id = $1 AND project_id = $2;`
-                : `SELECT id, project_id, storage_key, status, audio_codec, metadata
-                   FROM media_assets
-                   WHERE id = $1 AND project_id = $2;`,
+              `SELECT id, project_id, storage_key, storage_destination_id, status, audio_codec, metadata,
+                      mime_type, file_size_bytes, upload_expected_sha256
+               FROM media_assets
+               WHERE id = $1 AND project_id = $2;`,
               [data.mediaAssetId, data.projectId],
             );
 
@@ -932,53 +985,34 @@ export async function processJob(
               );
             }
 
-            const storage = options.storageService ?? defaultStorageService;
-            let inputFilePath: string;
-            let materializedSourcePath: string | undefined;
-
-            if (objectReader) {
-              const expectedSizeBytes = parseExpectedSizeBytes(
-                asset.file_size_bytes,
-              );
-              const expectedSha256 = parseExpectedSha256(
-                asset.upload_expected_sha256,
-              );
-              const timeoutMs = computeRemoteIoTimeoutMs({
-                leaseDurationMs,
-                remainingLeaseMs: lease
-                  ? lease.remainingMs()
-                  : claimStartedAt + leaseDurationMs - performance.now(),
-                configuredTimeoutMs: options.remoteIoTimeoutMs,
-              });
-              const materializedSource = await materializeSourceObject({
-                objectReader,
-                storage,
-                storageKey: asset.storage_key,
-                expectedMimeType: asset.mime_type ?? "",
-                expectedSizeBytes,
-                expectedSha256,
-                maxSourceBytes:
-                  options.maxSourceBytes ?? DEFAULT_MAX_SOURCE_BYTES,
-                timeoutMs,
-                signals: [lease?.signal, options.signal],
-                tempPrefix: "src_transcode",
-              });
-              materializedSourcePath = materializedSource.filePath;
-              inputFilePath = materializedSource.filePath;
-            } else {
-              inputFilePath = storage.resolvePath(asset.storage_key);
-              const exists = await storage.fileExists(inputFilePath);
-              if (!exists) {
-                throw new Error(
-                  `Media file not found at storage path for asset "${data.mediaAssetId}"`,
-                );
-              }
-            }
+            const target = resolveJobStorageTarget(
+              options,
+              asset.storage_destination_id ?? null,
+            );
+            const source = await acquireJobSourceFile({
+              target,
+              assetId: data.mediaAssetId,
+              storageKey: asset.storage_key,
+              mimeType: asset.mime_type,
+              fileSizeBytes: asset.file_size_bytes,
+              uploadExpectedSha256: asset.upload_expected_sha256,
+              leaseDurationMs,
+              remainingLeaseMs: lease
+                ? lease.remainingMs()
+                : claimStartedAt + leaseDurationMs - performance.now(),
+              maxSourceBytes: options.maxSourceBytes,
+              signals: [lease?.signal, options.signal],
+              tempPrefix: "src_transcode",
+            });
+            const inputFilePath = source.filePath;
+            let materializedSourcePath: string | undefined = source.materialized
+              ? source.filePath
+              : undefined;
 
             const logicalKey = `rendition_${profile}`;
             const outputId = uuidv7();
             const renditionStorageKey = `media/${data.projectId}/${data.mediaAssetId}/renditions/${logicalKey}_${outputId}.mp4`;
-            const tempRenditionPath = storage.createTempFilePath(
+            const tempRenditionPath = target.scratchStorage.createTempFilePath(
               `transcode_${profile}`,
             );
 
@@ -1010,11 +1044,14 @@ export async function processJob(
                 signal: lease?.signal,
               });
               if (materializedSourcePath) {
-                await storage.unlinkFile(materializedSourcePath).catch(() => {});
+                await target.scratchStorage
+                  .unlinkFile(materializedSourcePath)
+                  .catch(() => {});
                 materializedSourcePath = undefined;
               }
               lease?.assertOwned();
 
+              const outputPublisher = target.outputPublisher;
               let outputIntent: OutputArtifactIntent | undefined;
               if (outputPublisher) {
                 if (transcodeResult.mimeType !== "video/mp4") {
@@ -1051,7 +1088,7 @@ export async function processJob(
                   remainingLeaseMs: lease
                     ? lease.remainingMs()
                     : claimStartedAt + leaseDurationMs - performance.now(),
-                  configuredTimeoutMs: options.remoteIoTimeoutMs,
+                  configuredTimeoutMs: target.remoteIoTimeoutMs,
                 });
                 const verifiedOutputIntent = outputIntent;
                 await runBoundedRemoteIo({
@@ -1069,7 +1106,10 @@ export async function processJob(
                 published = true;
                 remotePublished = true;
               } else {
-                await storage.commitFile(tempRenditionPath, renditionStorageKey);
+                await target.localStorage.commitFile(
+                  tempRenditionPath,
+                  renditionStorageKey,
+                );
                 published = true;
               }
               assertOwnership();
@@ -1125,11 +1165,11 @@ export async function processJob(
                 `INSERT INTO media_outputs (
                    id, media_asset_id, processing_job_id, output_type, logical_key,
                    version, is_current, storage_key, mime_type, file_size_bytes,
-                   width, height, metadata, created_at
+                   width, height, metadata, storage_destination_id, created_at
                  ) VALUES (
                    $1, $2, $3, 'rendition', $4,
                    $5, true, $6, 'video/mp4', $7,
-                   $8, $9, $10, NOW()
+                   $8, $9, $10, $11, NOW()
                  );`,
                 [
                   outputId,
@@ -1148,6 +1188,7 @@ export async function processJob(
                     duration_seconds: transcodeResult.durationSeconds,
                     bitrate_kbps: bitrateKbps,
                   }),
+                  target.destinationId,
                 ],
               );
 
@@ -1205,7 +1246,9 @@ export async function processJob(
               }
               // Our unique output cannot be referenced by a commit we never attempted.
               if (published && !remotePublished && !commitAttempted) {
-                await storage.unlinkFile(renditionStorageKey).catch(() => {});
+                await target.localStorage
+                  .unlinkFile(renditionStorageKey)
+                  .catch(() => {});
               }
               if (commitAttempted && !commitConfirmed) {
                 const uncertain = new RetryProcessingError(
@@ -1219,9 +1262,11 @@ export async function processJob(
               try {
                 client?.release(transactionOpen);
               } finally {
-                await storage.unlinkFile(tempRenditionPath).catch(() => {});
+                await target.scratchStorage
+                  .unlinkFile(tempRenditionPath)
+                  .catch(() => {});
                 if (materializedSourcePath) {
-                  await storage
+                  await target.scratchStorage
                     .unlinkFile(materializedSourcePath)
                     .catch(() => {});
                 }

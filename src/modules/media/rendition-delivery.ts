@@ -8,6 +8,40 @@ import type {
   ObjectStorageReader,
   PinnedObjectReader,
 } from "../../shared/storage/object-reader.js";
+import {
+  UnconfiguredStorageDestinationError,
+  type StorageRuntime,
+} from "../../shared/storage/storage-runtime.js";
+
+export function resolveDeliveryBackend(input: {
+  storageRuntime?: StorageRuntime | undefined;
+  storageDestinationId: string | null | undefined;
+  fallbackStorage: Pick<StorageService, "resolvePath">;
+  fallbackObjectReader?: ObjectStorageReader | undefined;
+}): {
+  storage: Pick<StorageService, "resolvePath">;
+  objectReader?: ObjectStorageReader | undefined;
+} {
+  if (input.storageRuntime) {
+    const dest = input.storageRuntime.resolveDestination(
+      input.storageDestinationId ?? null,
+    );
+    if (dest.backend === "s3") {
+      return {
+        storage: input.fallbackStorage,
+        objectReader: dest.objectReader,
+      };
+    }
+    return { storage: dest.localStorage };
+  }
+  if (typeof input.storageDestinationId === "string") {
+    throw new UnconfiguredStorageDestinationError(input.storageDestinationId);
+  }
+  return {
+    storage: input.fallbackStorage,
+    objectReader: input.fallbackObjectReader,
+  };
+}
 
 export type ByteRangeResult =
   | { kind: "full" }
