@@ -45,6 +45,7 @@ const TEST_STORAGE_DIR = testStorageDirectory("transcoding-service");
 const VALID_SAMPLE_MP4 = resolve(TEST_STORAGE_DIR, "source-1080p.mp4");
 const SHORT_SAMPLE_MP4 = VALID_SAMPLE_MP4;
 process.env.STORAGE_BASE_DIR = TEST_STORAGE_DIR;
+process.env.STORAGE_BACKEND = "local";
 
 async function checkFileExists(path: string): Promise<boolean> {
   try {
@@ -833,13 +834,18 @@ describe("Milestone 3.5.3: Video Transcoding Suite", () => {
       await mkdir(resolve(destPath, ".."), { recursive: true });
       await copyFile(VALID_SAMPLE_MP4, destPath);
 
+      const { createStorageRuntime } = await import(
+        "../../shared/storage/storage-runtime.js"
+      );
+      const localRuntime = createStorageRuntime();
+
       // Create ready asset
       await pool.query(
         `INSERT INTO media_assets (
            id, project_id, original_filename, mime_type, file_size_bytes,
-           uploaded_bytes, storage_key, status, audio_codec, created_at, updated_at
-         ) VALUES ($1, $2, 'api_test.mp4', 'video/mp4', 100000, 100000, $3, 'ready', 'aac', NOW(), NOW());`,
-        [apiAssetId, testProjectId, storageKey],
+           uploaded_bytes, storage_key, storage_destination_id, status, audio_codec, created_at, updated_at
+         ) VALUES ($1, $2, 'api_test.mp4', 'video/mp4', 100000, 100000, $3, $4, 'ready', 'aac', NOW(), NOW());`,
+        [apiAssetId, testProjectId, storageKey, localRuntime.defaultDestinationId],
       );
 
       // Complete 360p rendition job
@@ -871,11 +877,13 @@ describe("Milestone 3.5.3: Video Transcoding Suite", () => {
         } as any,
         pool,
         {
+          storageRuntime: localRuntime,
           storageService: defaultStorageService,
           transcodingService,
           ffprobeService: ffprobe,
         },
       );
+      localRuntime.close();
 
       const outRes = await pool.query<{ storage_key: string }>(
         `SELECT storage_key FROM media_outputs WHERE media_asset_id = $1 AND logical_key = 'rendition_360p';`,

@@ -26,14 +26,40 @@ import {
 import {
   expectedClaimStorageKey,
   isValidClaimedUploadIntent,
+  isValidStorageDestinationId,
   SHA256_HEX_PATTERN,
   type ClaimedUploadIntent,
   type ClaimedUploadState,
   type RecordUploadIntentResult,
 } from "./upload-publication.js";
+import {
+  resolveStorageRuntimeConfig,
+  UnconfiguredStorageDestinationError,
+  type StorageRuntime,
+} from "../../shared/storage/storage-runtime.js";
 
 export class MediaService {
-  constructor(private db: Pool) {}
+  constructor(
+    private db: Pool,
+    private storageRuntime?: Pick<StorageRuntime, "resolveDestinationId">,
+  ) {}
+
+  private resolveInitialDestinationId(
+    projectDefaultDestinationId: string | null,
+  ): string {
+    if (this.storageRuntime) {
+      return this.storageRuntime.resolveDestinationId(
+        projectDefaultDestinationId,
+      );
+    }
+    const runtimeConfig = resolveStorageRuntimeConfig(process.env);
+    const candidate =
+      projectDefaultDestinationId ?? runtimeConfig.defaultDestinationId;
+    if (!Object.hasOwn(runtimeConfig.destinations, candidate)) {
+      throw new UnconfiguredStorageDestinationError(candidate);
+    }
+    return candidate;
+  }
 
   /**
    * Registers a new media asset upload intent and generates a single-use upload token.
@@ -58,6 +84,20 @@ export class MediaService {
       transcodingConfig = validation.config ?? null;
     }
 
+    const projectResult = await this.db.query<{
+      default_storage_destination_id: string | null;
+    }>(
+      `SELECT default_storage_destination_id FROM projects WHERE id = $1;`,
+      [projectId],
+    );
+    const projectRow = projectResult.rows[0];
+    if (!projectRow) {
+      throw new Error(`Project "${projectId}" not found`);
+    }
+    const storageDestinationId = this.resolveInitialDestinationId(
+      projectRow.default_storage_destination_id ?? null,
+    );
+
     const query = `
       INSERT INTO media_assets (
         id,
@@ -70,12 +110,13 @@ export class MediaService {
         upload_token_expires_at,
         storage_key,
         transcoding_config,
+        storage_destination_id,
         status,
         created_at,
         updated_at
       )
       VALUES ($1, $2, $3, $4, $5, 0, $6, clock_timestamp() + ($7 * interval '1 second'),
-              $8, $9, 'uploading', NOW(), NOW())
+              $8, $9, $10, 'uploading', NOW(), NOW())
       RETURNING id, project_id, status, original_filename, mime_type, file_size_bytes, uploaded_bytes,
                 transcoding_config, created_at, upload_token_expires_at;
     `;
@@ -101,6 +142,7 @@ export class MediaService {
       config.uploadTokenTtlSeconds,
       storageKey,
       transcodingConfig ? JSON.stringify(transcodingConfig) : null,
+      storageDestinationId,
     ]);
 
     const row = result.rows[0]!;
@@ -138,6 +180,7 @@ export class MediaService {
         project_id,
         file_size_bytes,
         storage_key,
+        storage_destination_id,
         status,
         upload_token_hash,
         upload_token_expires_at <= clock_timestamp() AS token_expired,
@@ -151,6 +194,7 @@ export class MediaService {
       project_id: string;
       file_size_bytes: string;
       storage_key: string;
+      storage_destination_id?: string | null;
       status: string;
       upload_token_hash: string | null;
       token_expired: boolean | null;
@@ -177,6 +221,13 @@ export class MediaService {
               : "in_progress_or_consumed",
         };
       }
+      const storageDestinationId = row.storage_destination_id ?? null;
+      if (
+        storageDestinationId !== null &&
+        !isValidStorageDestinationId(storageDestinationId)
+      ) {
+        throw new UnconfiguredStorageDestinationError(storageDestinationId);
+      }
       return {
         claimed: true,
         asset: {
@@ -184,6 +235,7 @@ export class MediaService {
           projectId: row.project_id,
           fileSizeBytes: Number(row.file_size_bytes),
           storageKey: row.storage_key,
+          storageDestinationId,
         },
       };
     }
@@ -213,15 +265,33 @@ export class MediaService {
     rawUploadToken: string,
     transferDurationMs = getStorageConfig().maxUploadDurationMs,
     publicationTimeoutMs = 0,
+    expectedStorageDestinationId?: string | null,
+    pinStorageDestinationId?: string,
   ): Promise<ClaimUploadResult<UploadAsset & { claimId: string }>> {
     const tokenHash = hashSha256(rawUploadToken);
     const claimId = uuidv7();
+    const checkDestination = expectedStorageDestinationId !== undefined;
+    const targetPinDestinationId =
+      pinStorageDestinationId ??
+      (typeof expectedStorageDestinationId === "string"
+        ? expectedStorageDestinationId
+        : null);
+    if (
+      targetPinDestinationId !== null &&
+      !isValidStorageDestinationId(targetPinDestinationId)
+    ) {
+      throw new UnconfiguredStorageDestinationError(targetPinDestinationId);
+    }
 
     const query = `
       WITH locked AS MATERIALIZED (
         SELECT id AS locked_id FROM media_assets
         WHERE id = $1 AND status = 'uploading'
-          AND upload_token_hash = $2 AND upload_claim_id IS NULL
+          AND upload_token_hash = $2 AND upload_claim_id IS NULL${
+            checkDestination
+              ? "\n          AND storage_destination_id IS NOT DISTINCT FROM $6::varchar"
+              : ""
+          }
         FOR UPDATE
       )
       UPDATE media_assets
@@ -231,6 +301,7 @@ export class MediaService {
         upload_claim_id = $3,
         upload_claim_deadline_at = clock_timestamp() + ($4 * interval '1 millisecond'),
         storage_key = format('media/%s/%s/uploads/%s/original.mp4', project_id, id, $3::uuid),
+        storage_destination_id = COALESCE(storage_destination_id, $5::varchar),
         metadata = jsonb_set(
           COALESCE(metadata, '{}'::jsonb),
           '{consumed_token_hash}',
@@ -240,25 +311,42 @@ export class MediaService {
       FROM locked
       WHERE id = locked_id
         AND (upload_token_expires_at IS NULL OR upload_token_expires_at > clock_timestamp())
-      RETURNING id, project_id, file_size_bytes, storage_key, upload_claim_id;
+      RETURNING id, project_id, file_size_bytes, storage_key, storage_destination_id, upload_claim_id;
     `;
+
+    const params: unknown[] = [
+      assetId,
+      tokenHash,
+      claimId,
+      transferDurationMs + publicationTimeoutMs + UPLOAD_FINALIZATION_ALLOWANCE_MS,
+      targetPinDestinationId,
+    ];
+    if (checkDestination) {
+      params.push(expectedStorageDestinationId);
+    }
 
     const result = await this.db.query<{
       id: string;
       project_id: string;
       file_size_bytes: string;
       storage_key: string;
+      storage_destination_id?: string | null;
       upload_claim_id: string;
-    }>(query, [
-      assetId,
-      tokenHash,
-      claimId,
-      transferDurationMs + publicationTimeoutMs + UPLOAD_FINALIZATION_ALLOWANCE_MS,
-    ]);
+    }>(query, params);
 
     const row = result.rows[0];
     if (row) {
       if (row.upload_claim_id !== claimId) throw new Error("Upload claim acknowledgement mismatch");
+      const storageDestinationId = row.storage_destination_id ?? null;
+      if (
+        (targetPinDestinationId !== null &&
+          storageDestinationId !== targetPinDestinationId) ||
+        (checkDestination &&
+          expectedStorageDestinationId !== null &&
+          storageDestinationId !== expectedStorageDestinationId)
+      ) {
+        throw new Error("Upload destination acknowledgement mismatch");
+      }
       return {
         claimed: true,
         asset: {
@@ -266,6 +354,7 @@ export class MediaService {
           projectId: row.project_id,
           fileSizeBytes: Number(row.file_size_bytes),
           storageKey: row.storage_key,
+          storageDestinationId,
           claimId,
         },
       };
@@ -331,6 +420,7 @@ export class MediaService {
       return { recorded: false, reason: "claim_invalid_or_expired" };
     }
 
+    const expectedDestinationId = intent.storageDestinationId ?? null;
     const query = `
       WITH locked AS MATERIALIZED (
         SELECT id AS locked_id FROM media_assets
@@ -340,6 +430,7 @@ export class MediaService {
           AND upload_claim_id = $3::uuid
           AND storage_key = $4
           AND file_size_bytes = $5
+          AND storage_destination_id IS NOT DISTINCT FROM $7::varchar
         FOR UPDATE
       )
       UPDATE media_assets
@@ -349,7 +440,7 @@ export class MediaService {
       WHERE id = locked_id
         AND upload_claim_deadline_at > clock_timestamp()
         AND upload_expected_sha256 IS NULL
-      RETURNING id, project_id, upload_claim_id, storage_key, file_size_bytes, upload_expected_sha256;
+      RETURNING id, project_id, upload_claim_id, storage_key, file_size_bytes, upload_expected_sha256, storage_destination_id;
     `;
 
     const result = await this.db.query<{
@@ -359,6 +450,7 @@ export class MediaService {
       storage_key: string;
       file_size_bytes: string;
       upload_expected_sha256: string;
+      storage_destination_id?: string | null;
     }>(query, [
       intent.assetId,
       intent.projectId,
@@ -366,6 +458,7 @@ export class MediaService {
       intent.storageKey,
       intent.fileSizeBytes,
       intent.expectedSha256,
+      expectedDestinationId,
     ]);
 
     const row = result.rows[0];
@@ -378,6 +471,7 @@ export class MediaService {
       row.project_id !== intent.projectId ||
       row.upload_claim_id !== intent.claimId ||
       row.storage_key !== intent.storageKey ||
+      (row.storage_destination_id ?? null) !== expectedDestinationId ||
       Number(row.file_size_bytes) !== intent.fileSizeBytes ||
       row.upload_expected_sha256 !== intent.expectedSha256
     ) {
@@ -400,6 +494,7 @@ export class MediaService {
         status,
         upload_claim_id,
         storage_key,
+        storage_destination_id,
         file_size_bytes,
         upload_expected_sha256,
         upload_claim_deadline_at > clock_timestamp() AS claim_active
@@ -411,6 +506,7 @@ export class MediaService {
       status: string;
       upload_claim_id: string | null;
       storage_key: string;
+      storage_destination_id?: string | null;
       file_size_bytes: string;
       upload_expected_sha256: string | null;
       claim_active: boolean | null;
@@ -427,12 +523,15 @@ export class MediaService {
       return { kind: "missing_expected_checksum" };
     }
 
+    const storageDestinationId = row.storage_destination_id ?? null;
     const fileSizeBytes = Number(row.file_size_bytes);
     if (
       !Number.isSafeInteger(fileSizeBytes) ||
       fileSizeBytes <= 0 ||
       !SHA256_HEX_PATTERN.test(row.upload_expected_sha256) ||
-      row.storage_key !== expectedClaimStorageKey(projectId, assetId, claimId)
+      row.storage_key !== expectedClaimStorageKey(projectId, assetId, claimId) ||
+      (storageDestinationId !== null &&
+        !isValidStorageDestinationId(storageDestinationId))
     ) {
       return { kind: "invalid_intent" };
     }
@@ -445,6 +544,7 @@ export class MediaService {
         projectId,
         claimId,
         storageKey: row.storage_key,
+        storageDestinationId,
         fileSizeBytes,
         expectedSha256: row.upload_expected_sha256,
       },
@@ -544,6 +644,7 @@ export class MediaService {
       await client.query("SET LOCAL statement_timeout = '5s'");
       await client.query("SET LOCAL idle_in_transaction_session_timeout = '10s'");
 
+      const expectedDestinationId = intent.storageDestinationId ?? null;
       const updateAssetQuery = `
         WITH locked AS MATERIALIZED (
           SELECT id AS locked_id FROM media_assets
@@ -554,6 +655,7 @@ export class MediaService {
             AND storage_key = $4
             AND file_size_bytes = $5
             AND upload_expected_sha256 = $6
+            AND storage_destination_id IS NOT DISTINCT FROM $7::varchar
           FOR UPDATE
         )
         UPDATE media_assets
@@ -585,6 +687,7 @@ export class MediaService {
         intent.storageKey,
         intent.fileSizeBytes,
         intent.expectedSha256,
+        expectedDestinationId,
       ]);
 
       if (assetResult.rowCount === 0) {
@@ -624,6 +727,7 @@ export class MediaService {
            AND storage_key = $4
            AND file_size_bytes = $5
            AND upload_expected_sha256 = $6
+           AND storage_destination_id IS NOT DISTINCT FROM $7::varchar
            AND upload_claim_deadline_at > clock_timestamp()`,
         [
           intent.assetId,
@@ -632,6 +736,7 @@ export class MediaService {
           intent.storageKey,
           intent.fileSizeBytes,
           intent.expectedSha256,
+          expectedDestinationId,
         ],
       );
       if (active.rowCount !== 1) {
@@ -1062,11 +1167,12 @@ export class MediaService {
     assetId: string,
   ): Promise<{
     storageKey: string;
+    storageDestinationId: string | null;
     mimeType: string;
     fileSizeBytes: number;
   } | null> {
     const query = `
-      SELECT mo.storage_key, mo.mime_type, mo.file_size_bytes
+      SELECT mo.storage_key, mo.storage_destination_id, mo.mime_type, mo.file_size_bytes
       FROM media_outputs mo
       JOIN media_assets ma ON ma.id = mo.media_asset_id
       WHERE mo.media_asset_id = $1
@@ -1076,6 +1182,7 @@ export class MediaService {
     `;
     const result = await this.db.query<{
       storage_key: string;
+      storage_destination_id?: string | null;
       mime_type: string;
       file_size_bytes: string;
     }>(query, [assetId, projectId]);
@@ -1087,6 +1194,7 @@ export class MediaService {
 
     return {
       storageKey: row.storage_key,
+      storageDestinationId: row.storage_destination_id ?? null,
       mimeType: row.mime_type,
       fileSizeBytes: Number(row.file_size_bytes),
     };
@@ -1120,6 +1228,7 @@ export class MediaService {
     const outputQuery = `
       SELECT
         mo.storage_key,
+        mo.storage_destination_id,
         mo.mime_type,
         mo.file_size_bytes,
         mo.width,
@@ -1141,6 +1250,7 @@ export class MediaService {
 
     const result = await this.db.query<{
       storage_key: string | null;
+      storage_destination_id?: string | null;
       mime_type: string | null;
       file_size_bytes: string | null;
       width: number | null;
@@ -1158,6 +1268,7 @@ export class MediaService {
       return {
         status: "ready",
         storageKey: row.storage_key,
+        storageDestinationId: row.storage_destination_id ?? null,
         mimeType: row.mime_type ?? "video/mp4",
         fileSizeBytes: Number(row.file_size_bytes),
         width: row.width ?? undefined,

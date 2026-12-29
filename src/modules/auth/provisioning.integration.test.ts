@@ -21,7 +21,9 @@ import {
 const target = { database: TEST_DATABASE, role: TEST_ROLE };
 const pool = new TestPool({ max: 8, connectionTimeoutMillis: 3000 });
 const storage = testStorageDirectory("provisioning-live");
+const previousBackend = process.env.STORAGE_BACKEND;
 process.env.STORAGE_BASE_DIR = storage;
+process.env.STORAGE_BACKEND = "local";
 const app = buildApp({ logger: false });
 before(async () => {
   await app.ready();
@@ -29,6 +31,8 @@ before(async () => {
 after(async () => {
   await app.close();
   await pool.end();
+  if (previousBackend === undefined) delete process.env.STORAGE_BACKEND;
+  else process.env.STORAGE_BACKEND = previousBackend;
   await removeTestStorage(storage);
 });
 

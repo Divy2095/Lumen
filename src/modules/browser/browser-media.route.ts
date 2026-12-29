@@ -4,6 +4,7 @@ import type { RegisterMediaInput } from "../media/media.types.js";
 import {
   deliverRenditionFile,
   deliverThumbnailFile,
+  resolveDeliveryBackend,
 } from "../media/rendition-delivery.js";
 import { registrationBodySchema } from "../media/media.schema.js";
 import { InvalidTranscodingConfigError } from "../media/transcoding-profiles.js";
@@ -12,6 +13,7 @@ import {
   type StorageService,
 } from "../../shared/storage/local-storage.service.js";
 import type { ObjectStorageReader } from "../../shared/storage/object-reader.js";
+import type { StorageRuntime } from "../../shared/storage/storage-runtime.js";
 import {
   BrowserContextService,
   requireBrowserProject,
@@ -26,10 +28,11 @@ import {
 } from "./browser-media.schema.js";
 
 export const browserMediaRoutes: FastifyPluginAsync<{
+  storageRuntime?: StorageRuntime;
   storage?: Pick<StorageService, "resolvePath" | "fileExists">;
   objectReader?: ObjectStorageReader;
 }> = async (fastify, options) => {
-  const media = new MediaService(fastify.db);
+  const media = new MediaService(fastify.db, options.storageRuntime);
   const browserMedia = new BrowserMediaService(fastify.db);
   const context = new BrowserContextService(fastify.db);
   const storage = options.storage ?? defaultStorageService;
@@ -146,11 +149,17 @@ export const browserMediaRoutes: FastifyPluginAsync<{
             error: "thumbnail_not_found",
             message: "Thumbnail not found or not ready",
           });
+      const deliveryBackend = resolveDeliveryBackend({
+        storageRuntime: options.storageRuntime,
+        storageDestinationId: thumbnail.storageDestinationId,
+        fallbackStorage: storage,
+        fallbackObjectReader: options.objectReader,
+      });
       return deliverThumbnailFile({
         request,
         reply,
-        storage,
-        objectReader: options.objectReader,
+        storage: deliveryBackend.storage,
+        objectReader: deliveryBackend.objectReader,
         storageKey: thumbnail.storageKey,
         mimeType: thumbnail.mimeType,
         fileSizeBytes: thumbnail.fileSizeBytes,
@@ -207,11 +216,18 @@ export const browserMediaRoutes: FastifyPluginAsync<{
         return unavailable();
       }
 
+      const deliveryBackend = resolveDeliveryBackend({
+        storageRuntime: options.storageRuntime,
+        storageDestinationId: rendition.storageDestinationId,
+        fallbackStorage: storage,
+        fallbackObjectReader: options.objectReader,
+      });
+
       return deliverRenditionFile({
         request,
         reply,
-        storage,
-        objectReader: options.objectReader,
+        storage: deliveryBackend.storage,
+        objectReader: deliveryBackend.objectReader,
         storageKey: rendition.storageKey,
         mimeType: rendition.mimeType,
         fileSizeBytes: rendition.fileSizeBytes,

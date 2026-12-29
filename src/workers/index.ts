@@ -2,6 +2,7 @@ import { createMediaWorker, defaultWorkerLogger } from "./worker.js";
 import { MEDIA_PROCESSING_QUEUE } from "./queue.js";
 import { getRedisConfig } from "../config/redis.js";
 import { createDatabasePool } from "../database/pool.js";
+import { defaultStorageService } from "../shared/storage/local-storage.service.js";
 import {
   createStorageRuntime,
   workerStorageOptions,
@@ -16,6 +17,15 @@ async function startWorker(): Promise<void> {
   try {
     redisConfig = getRedisConfig();
     storageRuntime = createStorageRuntime();
+    await defaultStorageService.init();
+    for (const dest of storageRuntime.destinations.values()) {
+      if (
+        dest.backend === "local" &&
+        dest.localStorage !== defaultStorageService
+      ) {
+        await dest.localStorage.init();
+      }
+    }
   } catch (err) {
     logger.error({ err }, "Invalid worker configuration");
     process.exit(1);
@@ -27,7 +37,8 @@ async function startWorker(): Promise<void> {
       redisHost: redisConfig.host,
       redisPort: redisConfig.port,
       storageBackend: storageRuntime.backend,
-      ...(storageRuntime.backend === "s3"
+      defaultDestinationId: storageRuntime.defaultDestinationId,
+      ...(storageRuntime.hasS3Destinations
         ? { concurrency: storageRuntime.workerConcurrency }
         : {}),
       pid: process.pid,

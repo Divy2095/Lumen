@@ -71,6 +71,7 @@ async function fixture(
     bitrate: "1000000",
     frame_rate: "29.97",
     storage_key: "private/original.mp4",
+    storage_destination_id: null as string | null,
     metadata: {
       raw_ffprobe: "private-probe",
       consumed_token_hash: "private-hash",
@@ -124,6 +125,9 @@ async function fixture(
                   },
                 ],
         };
+      if (sql.includes("default_storage_destination_id")) {
+        return { rows: [{ default_storage_destination_id: null }] };
+      }
       if (sql.includes("FROM projects")) {
         assert.match(sql, /account_id = \$1 AND status = 'active'/);
         const id = values[0] === "other-account" ? otherProject : projectId;
@@ -159,6 +163,8 @@ async function fixture(
           original_filename: String(values[2]),
           file_size_bytes: String(values[4]),
           uploaded_bytes: "0",
+          storage_key: String(values[7]),
+          storage_destination_id: String(values[9]),
           upload_token_hash: String(values[5]),
           upload_token_expires_at: new Date(Date.now() + Number(values[6]) * 1000),
         };
@@ -254,9 +260,11 @@ async function fixture(
   } as unknown as Pool;
   const previous = {
     storage: process.env.STORAGE_BASE_DIR,
+    backend: process.env.STORAGE_BACKEND,
     cors: process.env.CORS_ALLOWED_ORIGINS,
   };
   process.env.STORAGE_BASE_DIR = directory;
+  process.env.STORAGE_BACKEND = "local";
   process.env.CORS_ALLOWED_ORIGINS = browserOrigin;
   const app = buildApp({
     skipDatabase: true,
@@ -291,6 +299,8 @@ async function fixture(
       await app.close();
       if (previous.storage === undefined) delete process.env.STORAGE_BASE_DIR;
       else process.env.STORAGE_BASE_DIR = previous.storage;
+      if (previous.backend === undefined) delete process.env.STORAGE_BACKEND;
+      else process.env.STORAGE_BACKEND = previous.backend;
       if (previous.cors === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
       else process.env.CORS_ALLOWED_ORIGINS = previous.cors;
       await rm(directory, { recursive: true, force: true });

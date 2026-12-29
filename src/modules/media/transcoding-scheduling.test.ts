@@ -38,8 +38,11 @@ describe("Milestone 3.5.2: Transactional Transcoding Scheduling Suite", () => {
   let mediaService: MediaService;
   let testAccountId: string;
   let testProjectId: string;
+  let previousStorageBackend: string | undefined;
 
   before(async () => {
+    previousStorageBackend = process.env.STORAGE_BACKEND;
+    process.env.STORAGE_BACKEND = "local";
     pool = new Pool({
       host: process.env.PGHOST ?? "127.0.0.1",
       port: process.env.PGPORT ? parseInt(process.env.PGPORT, 10) : 5432,
@@ -100,6 +103,8 @@ describe("Milestone 3.5.2: Transactional Transcoding Scheduling Suite", () => {
       await pool.end();
     }
     await removeTestStorage(TEST_STORAGE_DIR);
+    if (previousStorageBackend === undefined) delete process.env.STORAGE_BACKEND;
+    else process.env.STORAGE_BACKEND = previousStorageBackend;
   });
 
   function createMockProbeService(dimensions: {

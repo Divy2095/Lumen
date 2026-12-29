@@ -56,6 +56,7 @@ services:
       REDIS_PORT: '6379'
       REDIS_DB: '0'
       REDIS_PASSWORD: ${LUMEN_TEST_REDIS_PASSWORD:?required}
+      STORAGE_BACKEND: local
       STORAGE_BASE_DIR: /lumen-test-storage/runtime
     tmpfs:
       - /lumen-test-storage:mode=1777

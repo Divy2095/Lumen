@@ -21,6 +21,7 @@ import { InvalidStateTransitionError, UploadNotCommittedError } from "./media.ty
 
 // Dedicated test database
 const TEST_STORAGE_DIR = testStorageDirectory("media");
+process.env.STORAGE_BACKEND = "local";
 process.env.STORAGE_BASE_DIR = TEST_STORAGE_DIR;
 
 const testPool = new Pool({

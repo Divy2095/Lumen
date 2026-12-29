@@ -154,10 +154,11 @@ for (const caseName of cases) {
           assert.match(sql, /storage_key = \$4/);
           assert.match(sql, /file_size_bytes = \$5/);
           assert.match(sql, /upload_expected_sha256 = \$6/);
+          assert.match(sql, /storage_destination_id IS NOT DISTINCT FROM \$7::varchar/);
           assert.match(sql, /upload_claim_deadline_at > clock_timestamp\(\)/);
           assert.match(sql, /FOR UPDATE/);
           assert.deepEqual(parameters, [
-            assetId, projectId, asset.upload_claim_id, asset.storage_key, bytes.length, bytesSha256,
+            assetId, projectId, asset.upload_claim_id, asset.storage_key, bytes.length, bytesSha256, null,
           ]);
           if (caseName === "stale-finalize") asset.upload_claim_id = projectId;
           if (caseName === "expired-claim" || parameters[2] !== asset.upload_claim_id)
@@ -168,7 +169,7 @@ for (const caseName of cases) {
           throw new Error("injected job insert failure");
         if (sql.includes("SELECT 1 FROM media_assets") && sql.includes("upload_claim_deadline_at")) {
           assert.deepEqual(parameters, [
-            assetId, projectId, asset.upload_claim_id, asset.storage_key, bytes.length, bytesSha256,
+            assetId, projectId, asset.upload_claim_id, asset.storage_key, bytes.length, bytesSha256, null,
           ]);
           return { rowCount: caseName === "expired-before-commit" ? 0 : 1, rows: [] };
         }
@@ -212,8 +213,9 @@ for (const caseName of cases) {
           assert.match(sql, /FOR UPDATE/);
           assert.match(sql, /upload_claim_deadline_at > clock_timestamp\(\)/);
           assert.match(sql, /upload_expected_sha256 IS NULL/);
+          assert.match(sql, /storage_destination_id IS NOT DISTINCT FROM \$7::varchar/);
           assert.deepEqual(parameters, [
-            assetId, projectId, asset.upload_claim_id, asset.storage_key, bytes.length, bytesSha256,
+            assetId, projectId, asset.upload_claim_id, asset.storage_key, bytes.length, bytesSha256, null,
           ]);
           asset.upload_expected_sha256 = String(parameters[5]);
           return {
@@ -643,7 +645,7 @@ it("recoverClaimedUpload reconciles persisted intent across simulated restart wi
       query: async (sql: string, parameters: unknown[] = []) => {
         if (sql.includes("SET status = 'ready'")) {
           assert.deepEqual(parameters, [
-            assetId, projectId, claimId, key, bytes.length, bytesSha256,
+            assetId, projectId, claimId, key, bytes.length, bytesSha256, null,
           ]);
           if (options?.concurrentReady && current) {
             current.status = "ready";

@@ -80,6 +80,7 @@ export interface UploadAsset {
   projectId: string;
   fileSizeBytes: number;
   storageKey: string;
+  storageDestinationId?: string | null | undefined;
 }
 
 export type ClaimUploadResult<T extends UploadAsset = UploadAsset> =
@@ -99,6 +100,7 @@ export interface RenditionDeliveryResult {
     | "asset_not_found"
     | "invalid_profile";
   storageKey?: string | undefined;
+  storageDestinationId?: string | null | undefined;
   mimeType?: string | undefined;
   fileSizeBytes?: number | undefined;
   width?: number | undefined;

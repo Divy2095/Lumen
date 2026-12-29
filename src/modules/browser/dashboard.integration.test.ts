@@ -8,9 +8,15 @@ import { TestPool } from "../../test/db-guard.js";
 import { browserToken, testClerkService } from "./browser-test-fixtures.js";
 
 it("onboards Clerk owners, isolates projects, and manages keys that authorize the media API", { timeout: 30000 }, async (test) => {
+  const previousBackend = process.env.STORAGE_BACKEND;
+  process.env.STORAGE_BACKEND = "local";
   const app = buildApp({ logger: false, clerkService: testClerkService() });
   const db = new TestPool();
-  test.after(async () => { await Promise.all([app.close(), db.end()]); });
+  test.after(async () => {
+    if (previousBackend === undefined) delete process.env.STORAGE_BACKEND;
+    else process.env.STORAGE_BACKEND = previousBackend;
+    await Promise.all([app.close(), db.end()]);
+  });
   const subject = () => `user_${randomUUID().replaceAll("-", "")}`;
   const ownerSubject = subject();
   const otherSubject = subject();
