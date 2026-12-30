@@ -7,6 +7,7 @@
     "dev": "node --env-file-if-exists=.env --import tsx --watch src/server.ts",
     "worker": "node --env-file-if-exists=.env --import tsx src/workers/index.ts",
     "outbox:publisher": "node --env-file-if-exists=.env --import tsx src/workers/outbox-publisher.ts",
+    "export:cleanup": "node --env-file-if-exists=.env --import tsx src/workers/export-cleanup.ts",
     "job:test": "node --env-file-if-exists=.env --import tsx src/scripts/submit-test-job.ts",
     "provision": "node --env-file-if-exists=.env --import tsx src/scripts/provision.ts",
     "storage:temp:list": "node --env-file-if-exists=.env --import tsx src/scripts/list-temp-files.ts",

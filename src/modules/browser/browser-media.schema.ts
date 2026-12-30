@@ -19,7 +19,9 @@ const base = {
 const jobStates = ["queued", "processing", "completed", "failed", "cancelled"];
 const profileName = { type: "string", enum: ORDERED_PROFILE_NAMES };
 const renditionOutputProperties = {
-  url: text,
+  url: nullableText,
+  output_id: text,
+  confirmed_at: nullableText,
   mime_type: { type: "string", enum: ["video/mp4"] },
   width: nullableNumber,
   height: nullableNumber,
@@ -29,6 +31,17 @@ const renditionOutputProperties = {
   video_codec: nullableText,
   audio_codec: nullableText,
 };
+const requiredRenditionOutputProperties = [
+  "url",
+  "mime_type",
+  "width",
+  "height",
+  "file_size_bytes",
+  "version",
+  "duration_seconds",
+  "video_codec",
+  "audio_codec",
+];
 
 export const browserErrorResponses = {
   "4xx": {
@@ -56,6 +69,7 @@ export const browserRegistrationResponse = {
   ],
   properties: {
     ...base,
+    processing_mode: { type: "string", enum: ["hosted", "export"] },
     upload_token: text,
     upload_url: text,
     upload_expires_at: text,
@@ -75,6 +89,27 @@ export const browserStatusResponse = {
   ],
   properties: {
     ...base,
+    processing_mode: { type: "string", enum: ["hosted", "export"] },
+    export: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "state",
+        "settled_at",
+        "expires_at",
+        "expired_at",
+        "original_deleted_at",
+        "outputs_deleted_at",
+      ],
+      properties: {
+        state: { type: "string", enum: ["pending", "available", "expired"] },
+        settled_at: nullableText,
+        expires_at: nullableText,
+        expired_at: nullableText,
+        original_deleted_at: nullableText,
+        outputs_deleted_at: nullableText,
+      },
+    },
     updated_at: text,
     technical: {
       type: "object",
@@ -103,8 +138,11 @@ export const browserStatusResponse = {
       additionalProperties: false,
       required: ["status"],
       properties: {
-        status: { type: "string", enum: ["ready", "not_found", ...jobStates] },
+        status: { type: "string", enum: ["ready", "not_found", "expired", ...jobStates] },
         url: text,
+        output_id: text,
+        version: { type: "integer", minimum: 1 },
+        confirmed_at: nullableText,
       },
     },
     processing: {
@@ -168,6 +206,7 @@ export const browserStatusResponse = {
                   "failed",
                   "cancelled",
                   "ready",
+                  "expired",
                   "unavailable",
                 ],
               },
@@ -183,7 +222,7 @@ export const browserStatusResponse = {
               current_output: {
                 type: ["object", "null"],
                 additionalProperties: false,
-                required: Object.keys(renditionOutputProperties),
+                required: requiredRenditionOutputProperties,
                 properties: renditionOutputProperties,
               },
             },

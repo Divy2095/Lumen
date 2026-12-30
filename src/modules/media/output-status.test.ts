@@ -42,3 +42,67 @@ it("reports requested outputs before upload and maps upstream metadata failure t
     thumbnail: { state: "pending" }, renditions: [{ profile: "720p", state: "failed", reason: "metadata_failed" }],
   });
 });
+
+it("enriches export-mode outputs with identities and marks ready outputs expired while preserving failed and skipped", () => {
+  const outputMetadata = new Map([
+    ["thumbnail", { outputId: "out-thumb", version: 1, confirmedAt: "2026-01-01T01:00:00.000Z" }],
+    ["rendition_360p", { outputId: "out-360", version: 2, confirmedAt: null }],
+  ]);
+  const base = {
+    id: "asset",
+    status: "ready",
+    transcodingConfig: { profiles: ["360p", "480p", "720p"] },
+    jobs: [
+      { operation: "extract_metadata", profile: null, status: "completed" },
+      { operation: "generate_thumbnail", profile: null, status: "completed" },
+      { operation: "transcode", profile: "360p", status: "completed" },
+      { operation: "transcode", profile: "480p", status: "failed" },
+    ],
+    currentOutputs: ["thumbnail", "rendition_360p"],
+    skipped: [{ profile: "720p", reason: "SOURCE_ALREADY_WITHIN_PROFILE" }],
+    processingMode: "export" as const,
+    outputMetadata,
+  };
+  assert.deepEqual(describeAssetOutputs({ ...base, exportExpired: false }), {
+    thumbnail: {
+      state: "ready",
+      url: "/v1/media/asset/thumbnail",
+      output_id: "out-thumb",
+      version: 1,
+      confirmed_at: "2026-01-01T01:00:00.000Z",
+    },
+    renditions: [
+      {
+        profile: "360p",
+        state: "ready",
+        url: "/v1/media/asset/renditions/360p",
+        output_id: "out-360",
+        version: 2,
+        confirmed_at: null,
+      },
+      { profile: "480p", state: "failed", reason: "processing_failed" },
+      { profile: "720p", state: "skipped", reason: "SOURCE_ALREADY_WITHIN_PROFILE" },
+    ],
+  });
+  assert.deepEqual(describeAssetOutputs({ ...base, exportExpired: true }), {
+    thumbnail: {
+      state: "expired",
+      reason: "export_expired",
+      output_id: "out-thumb",
+      version: 1,
+      confirmed_at: "2026-01-01T01:00:00.000Z",
+    },
+    renditions: [
+      {
+        profile: "360p",
+        state: "expired",
+        reason: "export_expired",
+        output_id: "out-360",
+        version: 2,
+        confirmed_at: null,
+      },
+      { profile: "480p", state: "failed", reason: "processing_failed" },
+      { profile: "720p", state: "skipped", reason: "SOURCE_ALREADY_WITHIN_PROFILE" },
+    ],
+  });
+});

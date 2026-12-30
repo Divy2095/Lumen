@@ -56,6 +56,10 @@ import {
   defaultTranscodingService,
   type TranscodingService,
 } from "../modules/media/transcoding.service.js";
+import {
+  settleExportAssetIfTerminal,
+  settleExportAssetIfTerminalWithPool,
+} from "../modules/media/export-settlement.js";
 
 export interface ProcessJobOptions {
   signal?: AbortSignal | undefined;
@@ -304,6 +308,11 @@ export async function processJob(
               [data.jobId, data.projectId],
             );
             if (reaped.rowCount === 1) {
+              await settleExportAssetIfTerminalWithPool(
+                db,
+                data.mediaAssetId,
+                data.projectId,
+              );
               return {
                 jobId: data.jobId,
                 mediaAssetId: data.mediaAssetId,
@@ -374,12 +383,13 @@ export async function processJob(
               storage_key: string;
               storage_destination_id?: string | null;
               status: string;
+              processing_mode?: string | null;
               transcoding_config: TranscodingConfig | null;
               mime_type?: string;
               file_size_bytes?: string | number;
               upload_expected_sha256?: string | null;
             }>(
-              `SELECT id, project_id, storage_key, storage_destination_id, status, transcoding_config,
+              `SELECT id, project_id, storage_key, storage_destination_id, status, processing_mode, transcoding_config,
                       mime_type, file_size_bytes, upload_expected_sha256
                FROM media_assets
                WHERE id = $1 AND project_id = $2;`,
@@ -619,6 +629,14 @@ export async function processJob(
                 [data.jobId, claimedJob.current_attempt_number, leaseToken],
               );
 
+              if (asset.processing_mode === "export") {
+                await settleExportAssetIfTerminal(
+                  client,
+                  data.mediaAssetId,
+                  data.projectId,
+                );
+              }
+
               await client.query("COMMIT");
             } catch (txErr) {
               await client.query("ROLLBACK").catch(() => {});
@@ -635,11 +653,12 @@ export async function processJob(
               storage_destination_id?: string | null;
               duration_seconds: string | null;
               status: string;
+              processing_mode?: string | null;
               mime_type?: string;
               file_size_bytes?: string | number;
               upload_expected_sha256?: string | null;
             }>(
-              `SELECT id, project_id, storage_key, storage_destination_id, duration_seconds, status,
+              `SELECT id, project_id, storage_key, storage_destination_id, duration_seconds, status, processing_mode,
                       mime_type, file_size_bytes, upload_expected_sha256
                FROM media_assets
                WHERE id = $1 AND project_id = $2;`,
@@ -904,6 +923,14 @@ export async function processJob(
                 [data.jobId, claimedJob.current_attempt_number, leaseToken],
               );
 
+              if (asset.processing_mode === "export") {
+                await settleExportAssetIfTerminal(
+                  client,
+                  data.mediaAssetId,
+                  data.projectId,
+                );
+              }
+
               commitAttempted = true;
               await client.query("COMMIT");
               transactionOpen = false;
@@ -965,13 +992,14 @@ export async function processJob(
               storage_key: string;
               storage_destination_id?: string | null;
               status: string;
+              processing_mode?: string | null;
               audio_codec: string | null;
               metadata: any;
               mime_type?: string;
               file_size_bytes?: string | number;
               upload_expected_sha256?: string | null;
             }>(
-              `SELECT id, project_id, storage_key, storage_destination_id, status, audio_codec, metadata,
+              `SELECT id, project_id, storage_key, storage_destination_id, status, processing_mode, audio_codec, metadata,
                       mime_type, file_size_bytes, upload_expected_sha256
                FROM media_assets
                WHERE id = $1 AND project_id = $2;`,
@@ -1229,6 +1257,14 @@ export async function processJob(
                 [data.jobId, claimedJob.current_attempt_number, leaseToken],
               );
 
+              if (asset.processing_mode === "export") {
+                await settleExportAssetIfTerminal(
+                  client,
+                  data.mediaAssetId,
+                  data.projectId,
+                );
+              }
+
               assertOwnership();
               // A lost COMMIT acknowledgement is not proof of rollback.
               commitAttempted = true;
@@ -1324,6 +1360,13 @@ export async function processJob(
                 procErr?.message,
               ],
             );
+            if (claimedJob.current_attempt_number >= 3) {
+              await settleExportAssetIfTerminalWithPool(
+                db,
+                data.mediaAssetId,
+                data.projectId,
+              );
+            }
           }
 
           throw procErr;

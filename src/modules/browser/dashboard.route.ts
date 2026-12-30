@@ -5,12 +5,17 @@ import { DashboardService } from "./dashboard.service.js";
 type ProjectParams = { projectId: string };
 type KeyParams = ProjectParams & { keyId: string };
 type NameBody = { name: string };
+type ProcessingModeBody = { processing_mode: "hosted" | "export" };
 type KeyBody = NameBody & { expiresAt?: string };
 
 const projectPath = "/v1/browser/dashboard/projects";
 const nameBody = {
   type: "object", required: ["name"], additionalProperties: false,
   properties: { name: { type: "string", minLength: 1, maxLength: 100 } },
+};
+const processingModeBody = {
+  type: "object", required: ["processing_mode"], additionalProperties: false,
+  properties: { processing_mode: { type: "string", enum: ["hosted", "export"] } },
 };
 const keyBody = {
   ...nameBody,
@@ -56,6 +61,10 @@ export const dashboardRoutes: FastifyPluginAsync<{ target: DatabaseTarget }> = a
   app.patch<{ Params: ProjectParams; Body: NameBody }>(
     `${projectPath}/:projectId`, { schema: { body: nameBody } },
     async (request) => service.renameProject(request.clerkIdentity!, request.params.projectId, request.body.name),
+  );
+  app.patch<{ Params: ProjectParams; Body: ProcessingModeBody }>(
+    `${projectPath}/:projectId/processing-mode`, { schema: { body: processingModeBody } },
+    async (request) => service.setProcessingMode(request.clerkIdentity!, request.params.projectId, request.body.processing_mode),
   );
   app.get<{ Params: ProjectParams }>(`${projectPath}/:projectId/keys`, async (request) => ({
     keys: await service.listKeys(request.clerkIdentity!, request.params.projectId),

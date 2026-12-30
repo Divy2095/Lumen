@@ -205,3 +205,84 @@ test("does not follow redirects or use a supplied upload URL as a credential des
   await assert.rejects(client.uploadMedia({ ...registration, upload_url: "/redirect-target" }, { stream: Readable.from([]), byteLength: 4 }), { code: "invalid_response" });
   assert.equal(requests, 1);
 });
+
+test("supports read-only project inspection, per-output confirmation, and expired export terminal states", async t => {
+  const outputId = "40d39bd9-249c-439b-a1a0-bdae383c34d0";
+  const expiredOutputId = "50d39bd9-249c-439b-a1a0-bdae383c34d0";
+  let confirms = 0;
+
+  const client = await fixture(t, async (req, res) => {
+    assert.equal(req.headers.authorization, projectAuth);
+    if (req.url === "/v1/project" && req.method === "GET") {
+      return json(res, 200, { id: project, name: "Pilot", status: "active", processing_mode: "export" });
+    }
+    if (req.url === `${path}/export/confirm` && req.method === "POST") {
+      const body = await Readable.toWeb(req).getReader().read();
+      const parsed = JSON.parse(Buffer.from(body.value).toString()) as { output_id: string; version: number };
+      if (parsed.output_id === expiredOutputId) {
+        return json(res, 410, { error: "export_expired", message: "Export retention window has expired" });
+      }
+      confirms++;
+      return json(res, 200, {
+        asset_id: id,
+        output_id: parsed.output_id,
+        version: parsed.version,
+        output_type: "thumbnail",
+        logical_key: "thumbnail_default",
+        confirmed_at: "2026-01-01T00:05:00.000Z",
+        expires_at: "2026-01-02T00:00:00.000Z",
+      });
+    }
+    if (req.url === path && req.method === "GET") {
+      return json(res, 200, {
+        ...ready,
+        processing_mode: "export",
+        export: {
+          state: "expired",
+          settled_at: "2026-01-01T00:00:00.000Z",
+          expires_at: "2026-01-02T00:00:00.000Z",
+          expired_at: "2026-01-02T00:00:01.000Z",
+          original_deleted_at: "2026-01-01T00:01:00.000Z",
+          outputs_deleted_at: null,
+        },
+        output_status: {
+          thumbnail: { state: "expired", reason: "export_expired", output_id: expiredOutputId, version: 1, confirmed_at: null },
+          renditions: [{ profile: "360p", state: "ready", url: `${path}/renditions/360p`, output_id: outputId, version: 2, confirmed_at: null }],
+        },
+      });
+    }
+    if (req.url === `${path}/thumbnail`) {
+      return json(res, 410, { error: "export_expired" });
+    }
+    return json(res, 404, { error: "not_found" });
+  });
+
+  const projectInfo = await client.getProject();
+  assert.equal(projectInfo.processing_mode, "export");
+  assert.equal("setProjectProcessingMode" in client, false);
+
+  const confirmed = await client.confirmExportOutput(id, { output_id: outputId, version: 2 });
+  assert.equal(confirmed.output_id, outputId);
+  assert.equal(confirmed.version, 2);
+  assert.equal(confirms, 1);
+
+  await assert.rejects(
+    client.confirmExportOutput(id, { output_id: expiredOutputId, version: 1 }),
+    { code: "http_error", details: { status: 410, apiCode: "export_expired" } },
+  );
+
+  const expiredThumb = await client.waitForOutput(id, { kind: "thumbnail" }, { pollIntervalMs: 5 });
+  assert.deepEqual(expiredThumb, {
+    state: "expired",
+    reason: "export_expired",
+    output_id: expiredOutputId,
+    version: 1,
+    confirmed_at: null,
+  });
+
+  await using directory = await mkdtempDisposable(join(tmpdir(), "lumen-sdk-exp-"));
+  await assert.rejects(
+    client.downloadThumbnail(id, join(directory.path, "thumb.jpg")),
+    { code: "http_error", details: { status: 410, apiCode: "export_expired" } },
+  );
+});
