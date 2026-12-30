@@ -1,5 +1,9 @@
 import type { Pool } from "pg";
 import {
+  buildExportLifecyclePublic,
+  exportClockLateralJoin,
+} from "../media/export-settlement.js";
+import {
   ORDERED_PROFILE_NAMES,
   validateTranscodingConfig,
   type SkipReasonCode,
@@ -18,25 +22,40 @@ export interface BrowserJobState {
 }
 
 interface RenditionOutput {
+  output_id?: string;
   logical_key: string;
   width: number | null;
   height: number | null;
   file_size_bytes: string;
   version: number;
+  confirmed_at?: Date | string | null;
   duration_seconds: unknown;
   video_codec: unknown;
   audio_codec: unknown;
 }
 
+interface ThumbnailOutputMeta {
+  output_id: string;
+  version: number;
+  confirmed_at: Date | string | null;
+}
+
 interface BrowserAssetRow {
   id: string;
   status: "uploading" | "ready" | "failed" | "deleting" | "deleted";
+  processing_mode?: string | null;
   original_filename: string;
   mime_type: string;
   file_size_bytes: string;
   uploaded_bytes: string;
   created_at: Date;
   updated_at: Date;
+  export_expired_at?: Date | null;
+  export_original_deleted_at?: Date | null;
+  export_outputs_deleted_at?: Date | null;
+  effective_settled_at?: Date | null;
+  effective_expires_at?: Date | null;
+  export_is_expired?: boolean | null;
   duration_seconds: string | null;
   width: number | null;
   height: number | null;
@@ -49,6 +68,7 @@ interface BrowserAssetRow {
   skipped_profiles: unknown;
   jobs: (BrowserJobState & { profile: string | null })[];
   has_thumbnail: boolean;
+  thumbnail_output?: ThumbnailOutputMeta | null;
   rendition_outputs: RenditionOutput[];
 }
 
@@ -65,6 +85,7 @@ type Resolution =
 type ProfileOutcome =
   | Exclude<ProcessingState, "completed">
   | "ready"
+  | "expired"
   | "skipped"
   | "pending"
   | "blocked"
@@ -73,6 +94,8 @@ type ProfileOutcome =
 function transcodingStatus(
   asset: BrowserAssetRow,
   metadataState: ProcessingState | undefined,
+  isExport: boolean,
+  isExportExpired: boolean,
 ) {
   const config = validateTranscodingConfig(asset.transcoding_config ?? undefined);
   const mode = !config.valid
@@ -144,7 +167,17 @@ function transcodingStatus(
       const current_output =
         job_status && output && Number.isSafeInteger(recordedBytes) && recordedBytes > 0
           ? {
-              url: `/v1/browser/media/${asset.id}/renditions/${profile}`,
+              url: isExportExpired
+                ? null
+                : `/v1/browser/media/${asset.id}/renditions/${profile}`,
+              ...(isExport && output.output_id ? { output_id: output.output_id } : {}),
+              ...(isExport
+                ? {
+                    confirmed_at: output.confirmed_at
+                      ? new Date(output.confirmed_at).toISOString()
+                      : null,
+                  }
+                : {}),
               mime_type: "video/mp4",
               width: output.width,
               height: output.height,
@@ -170,7 +203,7 @@ function transcodingStatus(
           ? skipped.get(profile) ?? null
           : null;
       let outcome: ProfileOutcome = "unavailable";
-      if (current_output) outcome = "ready";
+      if (current_output) outcome = isExportExpired ? "expired" : "ready";
       else if (job_status && job_status !== "completed") outcome = job_status;
       else if (!job_status) {
         if (skip_reason) outcome = "skipped";
@@ -192,9 +225,13 @@ export class BrowserMediaService {
   async getStatus(projectId: string, assetId: string) {
     // One statement keeps the asset, resolution, jobs and outputs on the same PostgreSQL snapshot.
     const assets = await this.db.query<BrowserAssetRow>(
-      `SELECT id, status, original_filename, mime_type, file_size_bytes, uploaded_bytes,
+      `SELECT id, status, processing_mode, original_filename, mime_type, file_size_bytes, uploaded_bytes,
               created_at, updated_at, duration_seconds, width, height, video_codec,
               audio_codec, bitrate, frame_rate, transcoding_config,
+              export_expired_at, export_original_deleted_at, export_outputs_deleted_at,
+              export_clock.effective_settled_at,
+              export_clock.effective_expires_at,
+              export_clock.export_is_expired,
               a.metadata->'transcoding'->'eligible' AS eligible_profiles,
               CASE WHEN jsonb_typeof(a.metadata->'transcoding'->'skipped') = 'array'
                 THEN a.metadata->'transcoding'->'skipped'
@@ -211,10 +248,19 @@ export class BrowserMediaService {
                 SELECT 1 FROM media_outputs o
                 WHERE o.media_asset_id = a.id AND o.output_type = 'thumbnail' AND o.is_current
               ) AS has_thumbnail,
+              (
+                SELECT jsonb_build_object(
+                  'output_id', o.id, 'version', o.version, 'confirmed_at', o.export_confirmed_at
+                )
+                FROM media_outputs o
+                WHERE o.media_asset_id = a.id AND o.output_type = 'thumbnail' AND o.is_current
+                LIMIT 1
+              ) AS thumbnail_output,
               COALESCE((
                 SELECT jsonb_agg(jsonb_build_object(
-                  'logical_key', o.logical_key, 'width', o.width, 'height', o.height,
+                  'output_id', o.id, 'logical_key', o.logical_key, 'width', o.width, 'height', o.height,
                   'file_size_bytes', o.file_size_bytes::text, 'version', o.version,
+                  'confirmed_at', o.export_confirmed_at,
                   'duration_seconds', o.metadata->'duration_seconds',
                   'video_codec', o.metadata->'video_codec', 'audio_codec', o.metadata->'audio_codec'
                 ))
@@ -222,11 +268,17 @@ export class BrowserMediaService {
                 WHERE o.media_asset_id = a.id AND o.output_type = 'rendition'
                   AND o.mime_type = 'video/mp4' AND o.is_current
               ), '[]'::jsonb) AS rendition_outputs
-       FROM media_assets a WHERE id = $1 AND project_id = $2`,
+       FROM media_assets a
+       ${exportClockLateralJoin("a")}
+       WHERE id = $1 AND project_id = $2`,
       [assetId, projectId],
     );
     const asset = assets.rows[0];
     if (!asset) return null;
+
+    const isExport = asset.processing_mode === "export";
+    const isExportExpired = isExport && asset.export_is_expired === true;
+    const exportPublic = buildExportLifecyclePublic(asset);
 
     const thumbnailJob = asset.jobs.findLast(
       (job) => job.operation === "generate_thumbnail",
@@ -235,20 +287,34 @@ export class BrowserMediaService {
       (job) => job.operation === "extract_metadata",
     );
     const thumbnailStatus = asset.has_thumbnail
-      ? "ready"
+      ? isExportExpired
+        ? "expired"
+        : "ready"
       : thumbnailJob && thumbnailJob.status !== "completed"
         ? thumbnailJob.status
         : "not_found";
+    const thumbMeta = isExport ? asset.thumbnail_output : null;
+    const thumbIdentity = thumbMeta
+      ? {
+          output_id: thumbMeta.output_id,
+          version: thumbMeta.version,
+          confirmed_at: thumbMeta.confirmed_at
+            ? new Date(thumbMeta.confirmed_at).toISOString()
+            : null,
+        }
+      : {};
 
     return {
       id: asset.id,
       status: asset.status,
+      ...(isExport ? { processing_mode: "export" as const } : {}),
       original_filename: asset.original_filename,
       mime_type: asset.mime_type,
       file_size_bytes: Number(asset.file_size_bytes),
       uploaded_bytes: Number(asset.uploaded_bytes),
       created_at: asset.created_at.toISOString(),
       updated_at: asset.updated_at.toISOString(),
+      ...(exportPublic ? { export: exportPublic } : {}),
       technical: {
         duration_seconds: numeric(asset.duration_seconds),
         width: asset.width,
@@ -261,14 +327,15 @@ export class BrowserMediaService {
       thumbnail: asset.has_thumbnail
         ? {
             status: thumbnailStatus,
-            url: `/v1/browser/media/${asset.id}/thumbnail`,
+            ...(isExportExpired ? {} : { url: `/v1/browser/media/${asset.id}/thumbnail` }),
+            ...thumbIdentity,
           }
         : { status: thumbnailStatus },
       processing: asset.jobs.map((job) => ({
         operation: job.operation,
         status: job.status,
       })),
-      transcoding: transcodingStatus(asset, metadataJob?.status),
+      transcoding: transcodingStatus(asset, metadataJob?.status, isExport, isExportExpired),
     };
   }
 }

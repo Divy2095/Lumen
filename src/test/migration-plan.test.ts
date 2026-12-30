@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readTestMigrationPlan } from "./migration-plan.js";
 
-it("returns only the reviewed 001 through 008 up sections", async () => {
+it("returns only the reviewed 001 through 009 up sections", async () => {
   const plan = await readTestMigrationPlan();
   assert.deepEqual(
     plan.map((entry) => entry.name),
@@ -18,6 +18,7 @@ it("returns only the reviewed 001 through 008 up sections", async () => {
       "006_optional_account_email.sql",
       "007_upload_expected_checksum.sql",
       "008_storage_destinations.sql",
+      "009_process_and_export.sql",
     ],
   );
   assert.match(
@@ -43,19 +44,20 @@ it("fails closed for missing, extra, or unsafe migration files", async () => {
       "006_optional_account_email.sql",
       "007_upload_expected_checksum.sql",
       "008_storage_destinations.sql",
+      "009_process_and_export.sql",
     ];
     for (const name of names)
       await writeFile(
         join(directory, name),
         "-- Up Migration\nSELECT 1;\n-- Down Migration\nSELECT 1;\n",
       );
-    assert.equal((await readTestMigrationPlan(directory)).length, 8);
+    assert.equal((await readTestMigrationPlan(directory)).length, 9);
     await writeFile(
-      join(directory, "009_unreviewed.sql"),
+      join(directory, "010_unreviewed.sql"),
       "-- Up Migration\nSELECT 1;\n-- Down Migration\n",
     );
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
-    await rm(join(directory, "009_unreviewed.sql"));
+    await rm(join(directory, "010_unreviewed.sql"));
     await rm(join(directory, names[2]!));
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
     for (const unsafe of [
@@ -134,5 +136,23 @@ it("008 adds nullable immutable storage destination metadata without guessing le
   assert.match(
     await readFile("migrations/008_storage_destinations.sql", "utf8"),
     /Migration 008 is forward-only/,
+  );
+});
+
+it("009 adds hosted-default project mode and immutable export lifecycle without touching historical rows", async () => {
+  const up = (await readTestMigrationPlan())[8]!.up;
+  assert.match(up, /ADD COLUMN processing_mode VARCHAR\(20\) NOT NULL DEFAULT 'hosted'/);
+  assert.match(up, /ADD COLUMN processing_mode VARCHAR\(20\) NULL/);
+  assert.match(up, /export_expires_at = export_settled_at \+ INTERVAL '24 hours'/);
+  assert.match(up, /chk_media_assets_export_state/);
+  assert.match(up, /trg_media_assets_pin_processing_mode/);
+  assert.match(up, /trg_media_assets_export_guard/);
+  assert.match(up, /trg_media_outputs_export_guard/);
+  assert.match(up, /ADD COLUMN export_confirmed_at TIMESTAMPTZ NULL/);
+  assert.match(up, /ADD COLUMN export_deleted_at TIMESTAMPTZ NULL/);
+  assert.doesNotMatch(up, /^\s*(UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/im);
+  assert.match(
+    await readFile("migrations/009_process_and_export.sql", "utf8"),
+    /Migration 009 is forward-only/,
   );
 });

@@ -5,14 +5,18 @@ import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
-  MediaAsset, MediaOutput, MediaRegistration, MediaUpload, OutputStatus,
-  RegisterMediaInput, RenditionProfile, RequestOptions, TerminalOutputStatus, WaitOptions,
+  ConfirmExportOutputInput, ConfirmExportOutputResult, MediaAsset, MediaExportInfo,
+  MediaOutput, MediaRegistration, MediaUpload, OutputStatus, ProcessingMode,
+  ProjectSettings, RegisterMediaInput, RenditionProfile, RequestOptions,
+  TerminalOutputStatus, WaitOptions,
 } from "./types.js";
 
 export type * from "./types.js";
 
 const profiles = new Set(["360p", "480p", "720p", "1080p"]);
 const assetStates = new Set(["uploading", "ready", "failed", "deleting", "deleted"]);
+const processingModes = new Set(["hosted", "export"]);
+const exportStates = new Set(["pending", "available", "expired"]);
 const transient = new Set([408, 429, 500, 502, 503, 504]);
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
@@ -34,13 +38,38 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function readNullableTimestamp(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value === "string") return value;
+  throw invalidResponse();
+}
+
+function readOutputIdentity(entry: Record<string, unknown>) {
+  const extra: { output_id?: string; version?: number; confirmed_at?: string | null } = {};
+  if (entry.output_id !== undefined) {
+    if (typeof entry.output_id !== "string" || !uuid.test(entry.output_id)) throw invalidResponse();
+    extra.output_id = entry.output_id;
+  }
+  if (entry.version !== undefined) {
+    if (!Number.isSafeInteger(entry.version) || (entry.version as number) < 1) throw invalidResponse();
+    extra.version = entry.version as number;
+  }
+  if (entry.confirmed_at !== undefined) {
+    extra.confirmed_at = readNullableTimestamp(entry.confirmed_at);
+  }
+  return extra;
+}
+
 function readOutput(value: unknown): OutputStatus {
   const entry = object(value);
   switch (entry.state) {
     case "pending":
     case "unknown": return { state: entry.state };
     case "ready":
-      if (typeof entry.url === "string") return { state: "ready", url: entry.url };
+      if (typeof entry.url === "string") return { state: "ready", url: entry.url, ...readOutputIdentity(entry) };
+      break;
+    case "expired":
+      if (typeof entry.reason === "string") return { state: "expired", reason: entry.reason, ...readOutputIdentity(entry) };
       break;
     case "failed":
     case "skipped":
@@ -48,6 +77,34 @@ function readOutput(value: unknown): OutputStatus {
       break;
   }
   throw invalidResponse();
+}
+
+function readExportInfo(value: unknown): MediaExportInfo {
+  const info = object(value);
+  if (typeof info.state !== "string" || !exportStates.has(info.state)) throw invalidResponse();
+  return {
+    state: info.state as MediaExportInfo["state"],
+    settled_at: readNullableTimestamp(info.settled_at),
+    expires_at: readNullableTimestamp(info.expires_at),
+    expired_at: readNullableTimestamp(info.expired_at),
+    original_deleted_at: readNullableTimestamp(info.original_deleted_at),
+    outputs_deleted_at: readNullableTimestamp(info.outputs_deleted_at),
+  };
+}
+
+function readProjectSettings(value: unknown): ProjectSettings {
+  const project = object(value);
+  if (typeof project.id !== "string" || !uuid.test(project.id) ||
+    typeof project.name !== "string" || typeof project.status !== "string" ||
+    typeof project.processing_mode !== "string" || !processingModes.has(project.processing_mode)) {
+    throw invalidResponse();
+  }
+  return {
+    id: project.id,
+    name: project.name,
+    status: project.status,
+    processing_mode: project.processing_mode as ProcessingMode,
+  };
 }
 
 function readAsset(value: unknown, expectedId?: string): MediaAsset {
@@ -58,6 +115,14 @@ function readAsset(value: unknown, expectedId?: string): MediaAsset {
     typeof asset.mime_type !== "string" || typeof asset.created_at !== "string" ||
     !Number.isSafeInteger(asset.file_size_bytes) || !Number.isSafeInteger(asset.uploaded_bytes)) throw invalidResponse();
 
+  if (asset.processing_mode !== undefined) {
+    if (typeof asset.processing_mode !== "string" || !processingModes.has(asset.processing_mode)) {
+      throw invalidResponse();
+    }
+  }
+  if (asset.export !== undefined) {
+    asset.export = readExportInfo(asset.export);
+  }
   if (asset.output_status !== undefined) {
     const outputs = object(asset.output_status);
     if (!Array.isArray(outputs.renditions)) throw invalidResponse();
@@ -103,6 +168,61 @@ export class LumenClient {
     }
     this.#baseUrl = url.href.replace(/\/+$/, "");
     this.#apiKey = options.apiKey;
+  }
+
+  async getProject({ signal }: RequestOptions = {}): Promise<ProjectSettings> {
+    const response = await this.#request("/v1/project", {}, signal);
+    try {
+      return readProjectSettings(await response.json());
+    } catch (error) {
+      if (signal?.aborted) throw new LumenError("cancelled", "The project read was cancelled.");
+      if (error instanceof TypeError) throw new LumenError("transport_error", "The Lumen project response was interrupted.");
+      throw invalidResponse();
+    }
+  }
+
+  async confirmExportOutput(
+    id: string,
+    input: ConfirmExportOutputInput,
+    { signal }: RequestOptions = {},
+  ): Promise<ConfirmExportOutputResult> {
+    const path = `${assetPath(id)}/export/confirm`;
+    if (!input || typeof input.output_id !== "string" || !uuid.test(input.output_id)) {
+      throw new LumenError("invalid_output_id", "Provide a valid Lumen output ID.");
+    }
+    if (!Number.isSafeInteger(input.version) || input.version < 1) {
+      throw new LumenError("invalid_output_version", "Provide a positive integer output version.");
+    }
+    const response = await this.#request(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ output_id: input.output_id, version: input.version }),
+    }, signal, id, this.#apiKey, false);
+    try {
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        throw invalidResponse();
+      }
+      const value = object(await response.json());
+      if (value.asset_id !== id || value.output_id !== input.output_id ||
+        value.version !== input.version ||
+        (value.output_type !== "thumbnail" && value.output_type !== "rendition") ||
+        typeof value.logical_key !== "string" || typeof value.confirmed_at !== "string") {
+        throw invalidResponse();
+      }
+      return {
+        asset_id: value.asset_id,
+        output_id: value.output_id,
+        version: value.version,
+        output_type: value.output_type,
+        logical_key: value.logical_key,
+        confirmed_at: value.confirmed_at,
+        expires_at: readNullableTimestamp(value.expires_at ?? null),
+      };
+    } catch (error) {
+      if (error instanceof LumenError) throw error;
+      throw uncertain(id);
+    }
   }
 
   async registerMedia(input: RegisterMediaInput, { signal }: RequestOptions = {}): Promise<MediaRegistration> {
@@ -256,7 +376,14 @@ export class LumenClient {
     }
   }
 
-  async #request(path: string, init: RequestInit, signal?: AbortSignal, write?: string | null, credential = this.#apiKey): Promise<Response> {
+  async #request(
+    path: string,
+    init: RequestInit,
+    signal?: AbortSignal,
+    write?: string | null,
+    credential = this.#apiKey,
+    conflictIsUncertain = true,
+  ): Promise<Response> {
     if (signal?.aborted) throw new LumenError("cancelled", "The request was cancelled before it was sent.");
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${credential}`);
@@ -270,7 +397,12 @@ export class LumenClient {
     }
     if (response.ok) return response;
 
-    if (write !== undefined && (response.status >= 500 || response.status === 408 || (write !== null && response.status === 409))) {
+    if (
+      write !== undefined &&
+      (response.status >= 500 ||
+        response.status === 408 ||
+        (conflictIsUncertain && write !== null && response.status === 409))
+    ) {
       await response.body?.cancel().catch(() => {});
       throw uncertain(write);
     }

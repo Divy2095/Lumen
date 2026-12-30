@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { S3Client } from "@aws-sdk/client-s3";
+import {
+  createLocalExportObjectDeleter,
+  S3ExportObjectDeleter,
+  type ExportObjectDeleter,
+  type S3DeleteCommandClient,
+} from "./export-deletion.js";
 import { createLocalOriginalUploadPublisher } from "../../modules/media/upload-publication.js";
 import {
   defaultStorageService,
@@ -121,6 +127,7 @@ export type StorageDestinationRuntime =
       readonly localStorage: StorageService;
       readonly scratchStorage: StorageService;
       readonly originalPublisher: OriginalUploadPublisher;
+      readonly exportObjectDeleter: ExportObjectDeleter;
       readonly publicationTimeoutMs: 0;
     }
   | {
@@ -131,6 +138,7 @@ export type StorageDestinationRuntime =
       readonly originalPublisher: OriginalUploadPublisher;
       readonly objectReader: ObjectStorageReader;
       readonly outputPublisher: OutputArtifactPublisher;
+      readonly exportObjectDeleter: ExportObjectDeleter;
       readonly publicationTimeoutMs: number;
       readonly remoteIoTimeoutMs: number;
     };
@@ -545,6 +553,7 @@ export function createStorageRuntime(
             localStorage,
             scratchStorage: localStorage,
             originalPublisher: createLocalOriginalUploadPublisher(localStorage),
+            exportObjectDeleter: createLocalExportObjectDeleter(localStorage),
             publicationTimeoutMs: 0 as const,
           }),
         );
@@ -566,6 +575,10 @@ export function createStorageRuntime(
             }),
             outputPublisher: new S3OutputStorageAdapter(destConfig.s3, {
               client: sharedClient,
+            }),
+            // Existing SharedS3Client test doubles omit DeleteObjectCommand; real S3Client supports it.
+            exportObjectDeleter: new S3ExportObjectDeleter(destConfig.s3, {
+              client: sharedClient as unknown as S3DeleteCommandClient,
             }),
             publicationTimeoutMs:
               destConfig.s3.uploadTimeoutMs + destConfig.s3.requestTimeoutMs,

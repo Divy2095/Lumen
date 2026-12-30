@@ -149,6 +149,12 @@ export const browserMediaRoutes: FastifyPluginAsync<{
             error: "thumbnail_not_found",
             message: "Thumbnail not found or not ready",
           });
+      if (thumbnail.status === "expired") {
+        return reply.status(410).send({
+          error: "export_expired",
+          message: "Export retention window has expired for this media asset",
+        });
+      }
       const deliveryBackend = resolveDeliveryBackend({
         storageRuntime: options.storageRuntime,
         storageDestinationId: thumbnail.storageDestinationId,
@@ -197,6 +203,12 @@ export const browserMediaRoutes: FastifyPluginAsync<{
           error: "rendition_not_found",
           message: "Rendition is not available",
         });
+      if (rendition.status === "expired") {
+        return reply.status(410).send({
+          error: "export_expired",
+          message: "Export retention window has expired for this media asset",
+        });
+      }
       if (rendition.status === "asset_not_found") {
         return reply.status(404).send({
           error: "asset_not_found",

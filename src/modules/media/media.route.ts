@@ -22,7 +22,11 @@ import {
 } from "../../shared/storage/storage-runtime.js";
 import { getStorageConfig } from "../../config/storage.js";
 import { InvalidTranscodingConfigError } from "./transcoding-profiles.js";
-import { registrationBodySchema } from "./media.schema.js";
+import {
+  assetIdParamsSchema,
+  confirmExportOutputBodySchema,
+  registrationBodySchema,
+} from "./media.schema.js";
 import {
   deliverRenditionFile,
   deliverThumbnailFile,
@@ -93,6 +97,28 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
   } catch {
     throw new Error("Unable to initialize local media storage");
   }
+
+  // GET /v1/project (Read-only inspection of authenticated project settings)
+  fastify.get(
+    "/v1/project",
+    {
+      onRequest: async (_request, reply) => {
+        reply.header("Cache-Control", "no-store");
+      },
+      preHandler: [(fastify as any).authenticateApiKey],
+    },
+    async (request, reply) => {
+      const project = request.project!;
+      const settings = await mediaService.getProjectSettings(project.id);
+      if (!settings) {
+        return reply.status(404).send({
+          error: "project_not_found",
+          message: "Project not found",
+        });
+      }
+      return reply.status(200).send(settings);
+    },
+  );
 
   // POST /v1/media (Register media asset upload intent)
   fastify.post(
@@ -695,6 +721,61 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
     },
   );
 
+  // POST /v1/media/:id/export/confirm (Idempotently confirm customer copy of an export output)
+  fastify.post(
+    "/v1/media/:id/export/confirm",
+    {
+      onRequest: async (_request, reply) => {
+        reply.header("Cache-Control", "no-store");
+      },
+      preHandler: [(fastify as any).authenticateApiKey],
+      schema: {
+        params: assetIdParamsSchema,
+        body: confirmExportOutputBodySchema,
+      },
+    },
+    async (request, reply) => {
+      const project = request.project!;
+      const { id: assetId } = request.params as { id: string };
+      const { output_id: outputId, version } = request.body as {
+        output_id: string;
+        version: number;
+      };
+
+      const outcome = await mediaService.confirmExportOutput(
+        project.id,
+        assetId,
+        outputId,
+        version,
+      );
+
+      switch (outcome.status) {
+        case "confirmed":
+          return reply.status(200).send(outcome.result);
+        case "asset_not_found":
+          return reply.status(404).send({
+            error: "asset_not_found",
+            message: "Media asset not found in this project",
+          });
+        case "invalid_processing_mode":
+          return reply.status(409).send({
+            error: "invalid_processing_mode",
+            message: "Export confirmation is only supported for export-mode assets",
+          });
+        case "output_not_found":
+          return reply.status(404).send({
+            error: "output_not_found",
+            message: "Export output not found for this asset and version",
+          });
+        case "export_expired":
+          return reply.status(410).send({
+            error: "export_expired",
+            message: "Export retention window has expired for this media asset",
+          });
+      }
+    },
+  );
+
   // GET /v1/media/:id/thumbnail (Stream thumbnail image)
   fastify.get(
     "/v1/media/:id/thumbnail",
@@ -713,6 +794,14 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
         });
       }
 
+      if (thumbnail.status === "expired") {
+        reply.header("Cache-Control", "private, no-store");
+        return reply.status(410).send({
+          error: "export_expired",
+          message: "Export retention window has expired for this media asset",
+        });
+      }
+
       const deliveryBackend = resolveDeliveryBackend({
         storageRuntime: options.storageRuntime,
         storageDestinationId: thumbnail.storageDestinationId,
@@ -728,7 +817,10 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
         storageKey: thumbnail.storageKey,
         mimeType: thumbnail.mimeType,
         fileSizeBytes: thumbnail.fileSizeBytes,
-        cacheControl: "private, max-age=86400",
+        cacheControl:
+          thumbnail.processingMode === "export"
+            ? "private, no-store"
+            : "private, max-age=86400",
         unavailable: () =>
           reply.status(404).send({
             error: "thumbnail_not_found",
@@ -773,6 +865,17 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
         assetId,
         profile,
       );
+
+      if (rendition.processingMode === "export") {
+        reply.header("Cache-Control", "private, no-store");
+      }
+
+      if (rendition.status === "expired") {
+        return reply.status(410).send({
+          error: "export_expired",
+          message: "Export retention window has expired for this media asset",
+        });
+      }
 
       if (rendition.status === "asset_not_found") {
         return reply.status(404).send({

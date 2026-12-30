@@ -2,13 +2,21 @@ import type { Pool, PoolClient } from "pg";
 import { uuidv7 } from "uuidv7";
 import { generateUploadToken, hashSha256 } from "../../shared/crypto.js";
 import { getStorageConfig, UPLOAD_FINALIZATION_ALLOWANCE_MS } from "../../config/storage.js";
-import { describeAssetOutputs, type OutputJob } from "./output-status.js";
+import { describeAssetOutputs, type OutputIdentityMeta, type OutputJob } from "./output-status.js";
 import {
+  buildExportLifecyclePublic,
+  exportClockLateralJoin,
+  normalizeProcessingMode,
+} from "./export-settlement.js";
+import {
+  type ConfirmExportOutputOutcome,
+  type ProjectSettingsPublic,
   type RegisterMediaInput,
   type RegisterMediaResponse,
   type MediaAssetPublic,
   type ClaimUploadResult,
   type UploadAsset,
+  type ThumbnailDeliveryResult,
   type ThumbnailInfo,
   type TranscodingStatusInfo,
   type TranscodingRenditionInfo,
@@ -59,6 +67,28 @@ export class MediaService {
       throw new UnconfiguredStorageDestinationError(candidate);
     }
     return candidate;
+  }
+
+  async getProjectSettings(
+    projectId: string,
+  ): Promise<ProjectSettingsPublic | null> {
+    const res = await this.db.query<{
+      id: string;
+      name: string;
+      status: string;
+      processing_mode?: string | null;
+    }>(
+      `SELECT id, name, status, processing_mode FROM projects WHERE id = $1;`,
+      [projectId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      status: row.status,
+      processing_mode: normalizeProcessingMode(row.processing_mode),
+    };
   }
 
   /**
@@ -117,7 +147,7 @@ export class MediaService {
       )
       VALUES ($1, $2, $3, $4, $5, 0, $6, clock_timestamp() + ($7 * interval '1 second'),
               $8, $9, $10, 'uploading', NOW(), NOW())
-      RETURNING id, project_id, status, original_filename, mime_type, file_size_bytes, uploaded_bytes,
+      RETURNING id, project_id, status, processing_mode, original_filename, mime_type, file_size_bytes, uploaded_bytes,
                 transcoding_config, created_at, upload_token_expires_at;
     `;
 
@@ -125,6 +155,7 @@ export class MediaService {
       id: string;
       project_id: string;
       status: string;
+      processing_mode?: string | null;
       original_filename: string;
       mime_type: string;
       file_size_bytes: string;
@@ -151,6 +182,7 @@ export class MediaService {
       id: row.id,
       project_id: row.project_id,
       status: row.status,
+      processing_mode: normalizeProcessingMode(row.processing_mode),
       original_filename: row.original_filename,
       mime_type: row.mime_type,
       file_size_bytes: Number(row.file_size_bytes),
@@ -666,13 +698,14 @@ export class MediaService {
             updated_at = NOW()
         FROM locked
         WHERE id = locked_id AND upload_claim_deadline_at > clock_timestamp()
-        RETURNING id, project_id, status, original_filename, mime_type, file_size_bytes, uploaded_bytes, transcoding_config, created_at, updated_at;
+        RETURNING id, project_id, status, processing_mode, original_filename, mime_type, file_size_bytes, uploaded_bytes, transcoding_config, created_at, updated_at;
       `;
 
       const assetResult = await client.query<{
         id: string;
         project_id: string;
         status: string;
+        processing_mode?: string | null;
         original_filename: string;
         mime_type: string;
         file_size_bytes: string;
@@ -703,6 +736,7 @@ export class MediaService {
         id: assetRow.id,
         project_id: assetRow.project_id,
         status: assetRow.status,
+        processing_mode: normalizeProcessingMode(assetRow.processing_mode),
         original_filename: assetRow.original_filename,
         mime_type: assetRow.mime_type,
         file_size_bytes: Number(assetRow.file_size_bytes),
@@ -813,13 +847,14 @@ export class MediaService {
             updated_at = NOW()\
         FROM locked
         WHERE id = locked_id AND ($3::uuid IS NULL OR upload_claim_deadline_at > clock_timestamp())
-        RETURNING id, project_id, status, original_filename, mime_type, file_size_bytes, uploaded_bytes, transcoding_config, created_at, updated_at;
+        RETURNING id, project_id, status, processing_mode, original_filename, mime_type, file_size_bytes, uploaded_bytes, transcoding_config, created_at, updated_at;
       `;
 
       const assetResult = await client.query<{
         id: string;
         project_id: string;
         status: string;
+        processing_mode?: string | null;
         original_filename: string;
         mime_type: string;
         file_size_bytes: string;
@@ -847,6 +882,7 @@ export class MediaService {
         id: assetRow.id,
         project_id: assetRow.project_id,
         status: assetRow.status,
+        processing_mode: normalizeProcessingMode(assetRow.processing_mode),
         original_filename: assetRow.original_filename,
         mime_type: assetRow.mime_type,
         file_size_bytes: Number(assetRow.file_size_bytes),
@@ -937,33 +973,42 @@ export class MediaService {
   ): Promise<MediaAssetPublic | null> {
     const query = `
       SELECT
-        id,
-        project_id,
-        status,
-        original_filename,
-        mime_type,
-        file_size_bytes,
-        uploaded_bytes,
-        transcoding_config,
-        metadata,
-        created_at,
-        updated_at,
+        a.id,
+        a.project_id,
+        a.status,
+        a.processing_mode,
+        a.original_filename,
+        a.mime_type,
+        a.file_size_bytes,
+        a.uploaded_bytes,
+        a.transcoding_config,
+        a.metadata,
+        a.created_at,
+        a.updated_at,
+        a.export_expired_at,
+        a.export_original_deleted_at,
+        a.export_outputs_deleted_at,
+        export_clock.effective_settled_at,
+        export_clock.effective_expires_at,
+        export_clock.export_is_expired,
         COALESCE((
           SELECT jsonb_agg(jsonb_build_object('operation', j.operation, 'profile', j.parameters->>'profile', 'status', j.status)
                            ORDER BY j.created_at, j.id)
-          FROM processing_jobs j WHERE j.media_asset_id = media_assets.id
+          FROM processing_jobs j WHERE j.media_asset_id = a.id
         ), '[]'::jsonb) AS output_jobs,
         ARRAY(SELECT CASE WHEN o.output_type = 'thumbnail' THEN 'thumbnail' ELSE o.logical_key END
-          FROM media_outputs o WHERE o.media_asset_id = media_assets.id AND o.is_current
+          FROM media_outputs o WHERE o.media_asset_id = a.id AND o.is_current
             AND o.output_type IN ('thumbnail', 'rendition')) AS current_output_keys
-      FROM media_assets
-      WHERE id = $1 AND project_id = $2;
+      FROM media_assets a
+      ${exportClockLateralJoin("a")}
+      WHERE a.id = $1 AND a.project_id = $2;
     `;
 
     const result = await this.db.query<{
       id: string;
       project_id: string;
       status: string;
+      processing_mode?: string | null;
       original_filename: string;
       mime_type: string;
       file_size_bytes: string;
@@ -972,6 +1017,12 @@ export class MediaService {
       metadata: Record<string, any> | null;
       created_at: Date;
       updated_at: Date;
+      export_expired_at?: Date | null;
+      export_original_deleted_at?: Date | null;
+      export_outputs_deleted_at?: Date | null;
+      effective_settled_at?: Date | null;
+      effective_expires_at?: Date | null;
+      export_is_expired?: boolean | null;
       output_jobs: OutputJob[];
       current_output_keys: string[];
     }>(query, [assetId, projectId]);
@@ -981,18 +1032,25 @@ export class MediaService {
       return null;
     }
 
+    const processingMode = normalizeProcessingMode(row.processing_mode);
+    const isExport = processingMode === "export";
+    const isExportExpired = isExport && row.export_is_expired === true;
+    const outputMetaMap = new Map<string, OutputIdentityMeta>();
+
     // Query media_outputs for current thumbnail
     const thumbQuery = `
-      SELECT id, mime_type, file_size_bytes, width, height, created_at
+      SELECT id, version, mime_type, file_size_bytes, width, height, export_confirmed_at, created_at
       FROM media_outputs
       WHERE media_asset_id = $1 AND output_type = 'thumbnail' AND is_current = true;
     `;
     const thumbResult = await this.db.query<{
       id: string;
+      version?: number;
       mime_type: string;
       file_size_bytes: string;
       width: number | null;
       height: number | null;
+      export_confirmed_at?: Date | null;
       created_at: Date;
     }>(thumbQuery, [assetId]);
 
@@ -1000,9 +1058,22 @@ export class MediaService {
 
     if (thumbResult.rows.length > 0) {
       const tRow = thumbResult.rows[0]!;
+      const confirmedAt = tRow.export_confirmed_at
+        ? tRow.export_confirmed_at.toISOString()
+        : null;
+      if (isExport && tRow.id && tRow.version !== undefined) {
+        outputMetaMap.set("thumbnail", {
+          outputId: tRow.id,
+          version: tRow.version,
+          confirmedAt,
+        });
+      }
       thumbnail = {
-        status: "ready",
-        url: `/v1/media/${assetId}/thumbnail`,
+        status: isExportExpired ? "expired" : "ready",
+        ...(isExportExpired ? {} : { url: `/v1/media/${assetId}/thumbnail` }),
+        ...(isExport && tRow.id ? { output_id: tRow.id } : {}),
+        ...(isExport && tRow.version !== undefined ? { version: tRow.version } : {}),
+        ...(isExport ? { confirmed_at: confirmedAt } : {}),
         mime_type: tRow.mime_type,
         width: tRow.width,
         height: tRow.height,
@@ -1047,6 +1118,7 @@ export class MediaService {
 
     // Query current rendition outputs from media_outputs
     const currentOutputsRes = await this.db.query<{
+      id?: string;
       logical_key: string;
       version: number;
       storage_key: string;
@@ -1054,9 +1126,10 @@ export class MediaService {
       file_size_bytes: string;
       width: number | null;
       height: number | null;
+      export_confirmed_at?: Date | null;
       created_at: Date;
     }>(
-      `SELECT logical_key, version, storage_key, mime_type, file_size_bytes, width, height, created_at
+      `SELECT id, logical_key, version, storage_key, mime_type, file_size_bytes, width, height, export_confirmed_at, created_at
        FROM media_outputs
        WHERE media_asset_id = $1 AND output_type = 'rendition' AND is_current = true;`,
       [assetId],
@@ -1065,6 +1138,19 @@ export class MediaService {
     const currentOutputsMap = new Map(
       currentOutputsRes.rows.map((r) => [r.logical_key, r]),
     );
+    if (isExport) {
+      for (const r of currentOutputsRes.rows) {
+        if (r.id && r.version !== undefined) {
+          outputMetaMap.set(r.logical_key, {
+            outputId: r.id,
+            version: r.version,
+            confirmedAt: r.export_confirmed_at
+              ? r.export_confirmed_at.toISOString()
+              : null,
+          });
+        }
+      }
+    }
 
     const meta = row.metadata;
     const transcodeMeta = meta?.transcoding;
@@ -1089,7 +1175,10 @@ export class MediaService {
 
           const rendition: TranscodingRenditionInfo = {
             profile,
-            status: r.status,
+            status:
+              matchingOutput && r.status === "completed" && isExportExpired
+                ? "expired"
+                : r.status,
             target_width: params?.targetWidth,
             target_height: params?.targetHeight,
             job_id: r.id,
@@ -1104,7 +1193,15 @@ export class MediaService {
             rendition.completed_at = r.completed_at
               ? r.completed_at.toISOString()
               : matchingOutput.created_at.toISOString();
-            rendition.url = `/v1/media/${assetId}/renditions/${profile}`;
+            if (isExport) {
+              if (matchingOutput.id) rendition.output_id = matchingOutput.id;
+              rendition.confirmed_at = matchingOutput.export_confirmed_at
+                ? matchingOutput.export_confirmed_at.toISOString()
+                : null;
+            }
+            if (!isExportExpired) {
+              rendition.url = `/v1/media/${assetId}/renditions/${profile}`;
+            }
           }
 
           return rendition;
@@ -1117,16 +1214,19 @@ export class MediaService {
       };
     }
 
+    const exportPublic = buildExportLifecyclePublic(row);
     const publicAsset: MediaAssetPublic = {
       id: row.id,
       project_id: row.project_id,
       status: row.status,
+      processing_mode: processingMode,
       original_filename: row.original_filename,
       mime_type: row.mime_type,
       file_size_bytes: Number(row.file_size_bytes),
       uploaded_bytes: Number(row.uploaded_bytes),
       created_at: row.created_at.toISOString(),
       updated_at: row.updated_at.toISOString(),
+      ...(exportPublic ? { export: exportPublic } : {}),
       output_status: describeAssetOutputs({
         id: row.id,
         status: row.status,
@@ -1134,6 +1234,9 @@ export class MediaService {
         jobs: row.output_jobs,
         currentOutputs: row.current_output_keys,
         skipped: skippedProfiles,
+        processingMode,
+        exportExpired: isExportExpired,
+        outputMetadata: outputMetaMap,
       }),
     };
 
@@ -1165,16 +1268,18 @@ export class MediaService {
   async getThumbnail(
     projectId: string,
     assetId: string,
-  ): Promise<{
-    storageKey: string;
-    storageDestinationId: string | null;
-    mimeType: string;
-    fileSizeBytes: number;
-  } | null> {
+  ): Promise<ThumbnailDeliveryResult | null> {
     const query = `
-      SELECT mo.storage_key, mo.storage_destination_id, mo.mime_type, mo.file_size_bytes
+      SELECT
+        mo.storage_key,
+        mo.storage_destination_id,
+        mo.mime_type,
+        mo.file_size_bytes,
+        ma.processing_mode,
+        export_clock.export_is_expired
       FROM media_outputs mo
       JOIN media_assets ma ON ma.id = mo.media_asset_id
+      ${exportClockLateralJoin("ma")}
       WHERE mo.media_asset_id = $1
         AND ma.project_id = $2
         AND mo.output_type = 'thumbnail'
@@ -1185,18 +1290,43 @@ export class MediaService {
       storage_destination_id?: string | null;
       mime_type: string;
       file_size_bytes: string;
+      processing_mode?: string | null;
+      export_is_expired?: boolean | null;
     }>(query, [assetId, projectId]);
 
     const row = result.rows[0];
     if (!row) {
+      const assetCheck = await this.db.query<{
+        processing_mode?: string | null;
+        export_is_expired?: boolean | null;
+      }>(
+        `SELECT ma.processing_mode, export_clock.export_is_expired
+         FROM media_assets ma
+         ${exportClockLateralJoin("ma")}
+         WHERE ma.id = $1 AND ma.project_id = $2;`,
+        [assetId, projectId],
+      );
+      if (
+        assetCheck.rows[0]?.processing_mode === "export" &&
+        assetCheck.rows[0]?.export_is_expired === true
+      ) {
+        return { status: "expired" };
+      }
       return null;
     }
 
+    const processingMode = normalizeProcessingMode(row.processing_mode);
+    if (processingMode === "export" && row.export_is_expired === true) {
+      return { status: "expired" };
+    }
+
     return {
+      status: "ready",
       storageKey: row.storage_key,
       storageDestinationId: row.storage_destination_id ?? null,
       mimeType: row.mime_type,
       fileSizeBytes: Number(row.file_size_bytes),
+      processingMode,
     };
   }
 
@@ -1214,7 +1344,10 @@ export class MediaService {
     }
 
     // Verify media asset exists and belongs to project
-    const assetRes = await this.db.query<{ id: string }>(
+    const assetRes = await this.db.query<{
+      id: string;
+      processing_mode?: string | null;
+    }>(
       `SELECT id FROM media_assets WHERE id = $1 AND project_id = $2;`,
       [assetId, projectId],
     );
@@ -1224,7 +1357,7 @@ export class MediaService {
 
     const logicalKey = `rendition_${profile}`;
 
-    // Query current output and transcode job status
+    // Query current output, transcode job status, and export expiration state
     const outputQuery = `
       SELECT
         mo.storage_key,
@@ -1234,8 +1367,12 @@ export class MediaService {
         mo.width,
         mo.height,
         mo.version,
-        pj.status AS job_status
+        pj.status AS job_status,
+        ma.processing_mode,
+        export_clock.export_is_expired
       FROM processing_jobs pj
+      JOIN media_assets ma ON ma.id = pj.media_asset_id AND ma.project_id = pj.project_id
+      ${exportClockLateralJoin("ma")}
       LEFT JOIN media_outputs mo ON mo.media_asset_id = pj.media_asset_id
                                  AND mo.logical_key = $2
                                  AND mo.output_type = 'rendition'
@@ -1257,16 +1394,39 @@ export class MediaService {
       height: number | null;
       version: number | null;
       job_status: string;
+      processing_mode?: string | null;
+      export_is_expired?: boolean | null;
     }>(outputQuery, [assetId, logicalKey, profile, projectId]);
 
     const row = result.rows[0];
     if (!row) {
-      return { status: "not_found" };
+      const exportCheck = await this.db.query<{
+        processing_mode?: string | null;
+        export_is_expired?: boolean | null;
+      }>(
+        `SELECT ma.processing_mode, export_clock.export_is_expired
+         FROM media_assets ma
+         ${exportClockLateralJoin("ma")}
+         WHERE ma.id = $1 AND ma.project_id = $2;`,
+        [assetId, projectId],
+      );
+      const exportRow = exportCheck.rows[0];
+      const mode = normalizeProcessingMode(exportRow?.processing_mode);
+      if (mode === "export" && exportRow?.export_is_expired === true) {
+        return { status: "expired", processingMode: mode };
+      }
+      return { status: "not_found", processingMode: mode };
+    }
+
+    const processingMode = normalizeProcessingMode(row.processing_mode);
+    if (processingMode === "export" && row.export_is_expired === true) {
+      return { status: "expired", processingMode };
     }
 
     if (row.storage_key && row.file_size_bytes) {
       return {
         status: "ready",
+        processingMode,
         storageKey: row.storage_key,
         storageDestinationId: row.storage_destination_id ?? null,
         mimeType: row.mime_type ?? "video/mp4",
@@ -1278,13 +1438,140 @@ export class MediaService {
     }
 
     if (row.job_status === "queued" || row.job_status === "processing") {
-      return { status: "processing" };
+      return { status: "processing", processingMode };
     }
 
     if (row.job_status === "failed") {
-      return { status: "failed" };
+      return { status: "failed", processingMode };
     }
 
-    return { status: "not_found" };
+    return { status: "not_found", processingMode };
+  }
+
+  /**
+   * Idempotently confirms customer copy of a specific export output ID and version.
+   * Does not shorten retention or hide downloads.
+   */
+  async confirmExportOutput(
+    projectId: string,
+    assetId: string,
+    outputId: string,
+    version: number,
+  ): Promise<ConfirmExportOutputOutcome> {
+    const assetRes = await this.db.query<{
+      id: string;
+      processing_mode?: string | null;
+      effective_expires_at?: Date | null;
+      export_is_expired?: boolean | null;
+    }>(
+      `SELECT a.id, a.processing_mode, export_clock.effective_expires_at, export_clock.export_is_expired
+       FROM media_assets a
+       ${exportClockLateralJoin("a")}
+       WHERE a.id = $1 AND a.project_id = $2;`,
+      [assetId, projectId],
+    );
+    const assetRow = assetRes.rows[0];
+    if (!assetRow) {
+      return { status: "asset_not_found" };
+    }
+    if (assetRow.processing_mode !== "export") {
+      return { status: "invalid_processing_mode" };
+    }
+
+    const existingRes = await this.db.query<{
+      id: string;
+      output_type: "thumbnail" | "rendition";
+      logical_key: string;
+      version: number;
+      export_confirmed_at: Date | null;
+    }>(
+      `SELECT id, output_type, logical_key, version, export_confirmed_at
+       FROM media_outputs
+       WHERE id = $1 AND media_asset_id = $2 AND version = $3;`,
+      [outputId, assetId, version],
+    );
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      return { status: "output_not_found" };
+    }
+    if (existing.export_confirmed_at) {
+      return {
+        status: "confirmed",
+        result: {
+          asset_id: assetId,
+          output_id: existing.id,
+          version: existing.version,
+          output_type: existing.output_type,
+          logical_key: existing.logical_key,
+          confirmed_at: existing.export_confirmed_at.toISOString(),
+          expires_at: assetRow.effective_expires_at
+            ? assetRow.effective_expires_at.toISOString()
+            : null,
+        },
+      };
+    }
+    if (assetRow.export_is_expired === true) {
+      return { status: "export_expired" };
+    }
+
+    const updatedRes = await this.db.query<{
+      id: string;
+      output_type: "thumbnail" | "rendition";
+      logical_key: string;
+      version: number;
+      export_confirmed_at: Date;
+      effective_expires_at: Date | null;
+    }>(
+      `WITH asset_state AS (
+         SELECT a.id, a.processing_mode,
+                export_clock.effective_expires_at,
+                export_clock.export_is_expired
+         FROM media_assets a
+         ${exportClockLateralJoin("a")}
+         WHERE a.id = $1 AND a.project_id = $2
+       )
+       UPDATE media_outputs mo
+       SET export_confirmed_at = COALESCE(mo.export_confirmed_at, clock_timestamp())
+       FROM asset_state s
+       WHERE mo.id = $3
+         AND mo.media_asset_id = s.id
+         AND mo.version = $4
+         AND s.processing_mode = 'export'
+         AND (mo.export_confirmed_at IS NOT NULL OR NOT s.export_is_expired)
+       RETURNING mo.id, mo.output_type, mo.logical_key, mo.version, mo.export_confirmed_at,
+                 s.effective_expires_at;`,
+      [assetId, projectId, outputId, version],
+    );
+    const confirmed = updatedRes.rows[0];
+    if (!confirmed) {
+      const recheck = await this.db.query<{
+        export_is_expired?: boolean | null;
+      }>(
+        `SELECT export_clock.export_is_expired
+         FROM media_assets a
+         ${exportClockLateralJoin("a")}
+         WHERE a.id = $1 AND a.project_id = $2;`,
+        [assetId, projectId],
+      );
+      if (recheck.rows[0]?.export_is_expired === true) {
+        return { status: "export_expired" };
+      }
+      return { status: "output_not_found" };
+    }
+
+    return {
+      status: "confirmed",
+      result: {
+        asset_id: assetId,
+        output_id: confirmed.id,
+        version: confirmed.version,
+        output_type: confirmed.output_type,
+        logical_key: confirmed.logical_key,
+        confirmed_at: confirmed.export_confirmed_at.toISOString(),
+        expires_at: confirmed.effective_expires_at
+          ? confirmed.effective_expires_at.toISOString()
+          : null,
+      },
+    };
   }
 }

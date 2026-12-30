@@ -92,6 +92,24 @@ export class DashboardService {
     return result.rows[0];
   }
 
+  async setProcessingMode(
+    identity: VerifiedClerkIdentity,
+    rawId: string,
+    processingMode: "hosted" | "export",
+  ) {
+    const id = validateId(rawId);
+    const accountId = await new ClerkIdentityResolver(this.db).resolveAccountId(identity);
+    if (!accountId) throw new ProvisioningError("PROJECT_NOT_FOUND");
+    const result = await this.db.query<DashboardProject & { processing_mode: "hosted" | "export" }>(
+      `UPDATE projects SET processing_mode = $3, updated_at = clock_timestamp()
+       WHERE id = $1 AND account_id = $2 AND status = 'active'
+       RETURNING id, name, status, processing_mode`,
+      [id, accountId, processingMode],
+    );
+    if (!result.rows[0]) throw new ProvisioningError("PROJECT_NOT_FOUND");
+    return result.rows[0];
+  }
+
   private async withKeys<T>(
     identity: VerifiedClerkIdentity,
     action: (keys: ReturnType<typeof ProvisioningService.forAccount>) => Promise<T>,
