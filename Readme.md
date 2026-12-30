@@ -10,9 +10,7 @@ H.264/AAC output, renewed/fenced leases, safe redelivery, and contained local st
 This is development software, not a production-readiness claim.
 
 Milestone 3.6 adds local operator-controlled project provisioning and API-key
-issuance, metadata listing, revocation, and staged rotation. See the
-[developer onboarding guide](docs/developer-onboarding.md) for the first credential
-and the [key lifecycle guide](docs/api-key-lifecycle.md) for recovery and rotation.
+issuance, metadata listing, revocation, and staged rotation.
 
 ## Requirements
 
@@ -20,20 +18,15 @@ and the [key lifecycle guide](docs/api-key-lifecycle.md) for recovery and rotati
 - PostgreSQL 17 and Redis 7.
 - FFmpeg and FFprobe on PATH, or literal paths in FFMPEG_PATH/FFPROBE_PATH.
 - FFmpeg H.264 encoding (libx264 preferred, libopenh264 fallback), AAC, MP4,
-  MPEG-4 decoding, and JPEG support. Numeric/encoder settings are described in
-  [transcoding validation](docs/transcoding-validation.md).
+  MPEG-4 decoding, and JPEG support.
 - Docker Compose, or a working Podman-compatible Docker context, for containerized
   infrastructure. The application itself runs on the host for local development.
 
 ## Local development
 
-For a single-command launcher that manages PostgreSQL, Redis, the API, the outbox
-publisher, the worker, and Lumen Web, see
-[the local development stack guide](docs/local-development-stack.md). The manual
-setup below remains the source of truth for first-time configuration and
-provisioning.
-
-These are operator setup instructions; they are separate from disposable tests.
+The [local development launcher](scripts/dev-stack.sh) starts the development
+services and Lumen Web. The manual steps below cover first-time setup and
+provisioning. Use disposable infrastructure for integration tests.
 Development Compose persists data and publishes PostgreSQL/Redis only on loopback.
 
 1. Run `npm ci`.
@@ -53,10 +46,10 @@ Development Compose persists data and publishes PostgreSQL/Redis only on loopbac
    `002_add_transcoding_config.sql`, `003_webhook_contract.sql`, then
    `004_webhook_encryption_key_metadata.sql`. Migrations 003/004
    prepare webhook contracts and encryption metadata; signed delivery is not implemented
-   yet and their Down paths deliberately refuse to discard new history. See the
-   [webhook schema design](docs/webhook-contract.md). Do not execute SQL files wholesale: they also
-   contain destructive Down sections. `db:migrate:down` is destructive and requires
-   deliberate authorization; it is not a test-reset command.
+   yet and their Down paths deliberately refuse to discard new history. Do not
+   execute SQL files wholesale because they also contain destructive Down sections.
+   `db:migrate:down` requires deliberate authorization. Use the disposable
+   integration workflow to reset a test database.
 6. From a private interactive terminal, create ownership metadata and a project:
    `npm run provision -- project:create --database lumen --role lumen --name "Example project" --email developer@example.com`.
    Record the returned account/project UUIDs. Email ownership is not verified.
@@ -86,8 +79,8 @@ access is separate from media API-key authentication: possessing a project key
 does not grant database access or permission to provision credentials. Provisioning
 needs PostgreSQL only; the processing API additionally needs the services above.
 The media API does not offer public project or key management. The separate
-[Clerk browser API](docs/clerk-browser-integration.md) accepts Clerk session
-tokens for project lookup, media registration, status, and thumbnail retrieval.
+Clerk browser API accepts Clerk session tokens for project lookup, media
+registration, status, and thumbnail retrieval.
 An operator must link the Clerk identity to an existing account; signing in does
 not provision a Lumen project. The local playground uses this API for metadata
 and thumbnails and disables transcoding for its uploads.
@@ -97,7 +90,6 @@ The CLI supports `project:create`, `project:list`, `key:issue`, `key:list`,
 confirmation. There is no unattended write/secret-output mode. Explicit
 `--no-expiry` opts into a non-expiring key; `--expires-at` chooses a future UTC
 timestamp. Rotation leaves the predecessor valid until explicitly revoked.
-See [safe API examples and first-run commands](docs/developer-onboarding.md).
 
 | Endpoint | Authorization / behavior |
 | --- | --- |
@@ -128,12 +120,11 @@ Accept-Ranges and Content-Range are not advertised. Byte-range support is not im
   counting and process isolation. Includes small real FFmpeg/FFprobe tests; binaries
   must be available. No .env is loaded and no live PostgreSQL/Redis is required.
 - `test:integration:check`, `test:integration:migrate`, and `test:integration`:
-  guarded disposable-only commands; follow the
-  [isolated integration guide](docs/isolated-integration-tests.md), never development
-  migration/reset commands. Starting infrastructure and destructive test setup
-  require explicit authorization.
+  guarded commands for disposable test infrastructure. Use the settings in
+  [`.env.integration.example`](.env.integration.example). Starting infrastructure
+  and destructive test setup require explicit authorization.
 
-[Batch 4B](docs/batch-4b-verification.md) historically passed **336 integration
+Batch 4B historically passed **336 integration
 cases and 2,239 assertion calls**, with zero failures/skips after two stale test
 assertions were corrected. Migrations 001/002 and the complete authenticated HTTP
 upload → outbox → BullMQ → worker → rendition flow were verified. Its project was
@@ -147,28 +138,26 @@ PostgreSQL transactions and both lock orderings, existing API authentication and
 tenant isolation, and CLI reads/redirected-write refusal. Successful interactive
 CLI secret delivery was not exercised against a live database. Batch 4A adds
 documentation/security review and database-free verification, not another full
-integration run. See [security and verification notes](docs/milestone-3.6-security-review.md).
+integration run.
 
 Rootless Podman compatibility includes an internal network without published test
 ports, tmpfs data, a private SELinux label on the test-only init-script mount, and
-Podman-compatible runner tmpfs options. The guide describes context selection.
+Podman-compatible runner tmpfs options.
 
 ## Limitations and roadmap
 
 - Project onboarding is operator-controlled; signing in through Clerk does not
   create an account mapping or project. Account emails are unverified metadata.
 - Rotation is staged and not idempotent: duplicate/concurrent rotations can create
-  separate replacements. No predecessor relationship is persisted. See
-  [key recovery and limitations](docs/api-key-lifecycle.md).
+  separate replacements. No predecessor relationship is persisted.
 - Live successful PTY secret reveal remains a coverage gap. Terminal recording,
   screen capture, and shoulder surfing are outside the CLI's protection.
 - The locked migration-tool dependency chain has three moderate npm audit findings
-  representing two underlying advisories; see the scoped
-  [dependency review](docs/milestone-3.6-security-review.md). No automatic upgrade was applied.
+  representing two underlying advisories. No automatic upgrade was applied.
 - Signed completion/failure webhooks remain in the MVP roadmap.
 - Range/206 support, HLS, resumable uploads, SDKs, S3, and usage analytics are planned.
-- Crash orphan reconciliation is a [proposal](docs/rendition-file-safety.md), not an
-  implemented collector. Unknown COMMIT outcomes preserve files conservatively.
+- Crash orphan reconciliation remains a proposal. Unknown COMMIT outcomes
+  preserve files conservatively.
 - Path containment assumes no hostile local writer racing filesystem operations.
   Power-loss durability and production load/soak behavior are not verified.
 - Short-media integration success does not establish public-release readiness.
@@ -181,8 +170,6 @@ Podman-compatible runner tmpfs options. The guide describes context selection.
 - `src/test`: fail-closed integration safeguards, migration tooling, and test runner.
 - `migrations`: ordered PostgreSQL schema changes.
 - `infra/test`, `compose.test.yaml`: isolated disposable integration infrastructure.
-- `docs`: acceptance criteria, safety design, setup, and verification evidence.
 
 Operator webhook endpoint management is available through `npm run provision -- webhook:help`.
-See [endpoint management and external encryption keys](docs/webhook-endpoint-management.md).
 This configures destinations and signing secrets; outbound delivery remains unimplemented.
