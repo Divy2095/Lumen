@@ -33,19 +33,14 @@ import {
   UnconfiguredStorageDestinationError,
   type StorageRuntime,
 } from "../shared/storage/storage-runtime.js";
-import {
-  computeFileSha256AndVerifySize,
-  isValidOutputArtifactIntent,
-  type OutputArtifactIntent,
-  type OutputArtifactPublisher,
-} from "../shared/storage/output-artifact.js";
+import type { OutputArtifactPublisher } from "../shared/storage/output-artifact.js";
+import { completePublishedOutput } from "./output-completion.js";
 import {
   computeRemoteIoTimeoutMs,
   DEFAULT_MAX_SOURCE_BYTES,
   materializeSourceObject,
   parseExpectedSha256,
   parseExpectedSizeBytes,
-  runBoundedRemoteIo,
 } from "./remote-io.js";
 import {
   resolveTranscodingProfiles,
@@ -700,11 +695,6 @@ export async function processJob(
             const outputId = uuidv7();
             const thumbnailStorageKey = `media/${data.projectId}/${data.mediaAssetId}/thumbnails/${logicalKey}_${outputId}.jpg`;
 
-            let client: PoolClient | undefined;
-            let published = false;
-            let remotePublished = false;
-            let commitAttempted = false;
-            let transactionOpen = false;
             try {
               // Derive duration from trusted database column or fallback to probing
               let durationSeconds = asset.duration_seconds
@@ -749,225 +739,51 @@ export async function processJob(
                 materializedSourcePath = undefined;
               }
 
-              const outputPublisher = target.outputPublisher;
-              if (outputPublisher) {
-                if (thumbResult.mimeType !== "image/jpeg") {
-                  throw new Error("Thumbnail output mime type must be image/jpeg");
-                }
-                const outputSha256 = await computeFileSha256AndVerifySize(
-                  tempThumbnailPath,
-                  thumbResult.fileSizeBytes,
-                );
-                const outputIntent: OutputArtifactIntent = {
-                  projectId: data.projectId,
-                  mediaAssetId: data.mediaAssetId,
-                  outputId,
-                  outputType: "thumbnail",
-                  storageKey: thumbnailStorageKey,
-                  contentType: "image/jpeg",
-                  fileSizeBytes: thumbResult.fileSizeBytes,
-                  sha256: outputSha256,
-                };
-                if (!isValidOutputArtifactIntent(outputIntent)) {
-                  throw new Error("Invalid thumbnail output artifact intent");
-                }
-                const publishTimeoutMs = computeRemoteIoTimeoutMs({
-                  leaseDurationMs,
-                  remainingLeaseMs:
-                    claimStartedAt + leaseDurationMs - performance.now(),
-                  configuredTimeoutMs: target.remoteIoTimeoutMs,
-                });
-                const stagedThumbnailPath = tempThumbnailPath;
-                await runBoundedRemoteIo({
-                  timeoutMs: publishTimeoutMs,
-                  operationName: "Thumbnail publication",
-                  signals: [options.signal],
-                  run: async (ioSignal) => {
-                    await outputPublisher.publishOutput(
-                      stagedThumbnailPath,
-                      outputIntent,
-                      { signal: ioSignal },
+              await completePublishedOutput({
+                db,
+                outputType: "thumbnail",
+                target,
+                projectId: data.projectId,
+                mediaAssetId: data.mediaAssetId,
+                jobId: data.jobId,
+                attemptNumber: claimedJob.current_attempt_number,
+                leaseToken,
+                processingMode: asset.processing_mode,
+                outputId,
+                logicalKey,
+                storageKey: thumbnailStorageKey,
+                tempFilePath: tempThumbnailPath,
+                mimeType: thumbResult.mimeType,
+                fileSizeBytes: thumbResult.fileSizeBytes,
+                width: thumbResult.width,
+                height: thumbResult.height,
+                metadata: {
+                  offset_seconds: thumbResult.timestamp,
+                  format: "jpeg",
+                },
+                leaseDurationMs,
+                getRemainingLeaseMs: () =>
+                  claimStartedAt + leaseDurationMs - performance.now(),
+                signals: [options.signal],
+                onAfterRemotePublish: () => {
+                  if (options.signal?.aborted) {
+                    throw new RetryProcessingError(
+                      "Worker cancelled after thumbnail publication",
                     );
-                  },
-                });
-                published = true;
-                remotePublished = true;
-                if (options.signal?.aborted) {
-                  throw new RetryProcessingError(
-                    "Worker cancelled after thumbnail publication",
-                  );
-                }
-              } else {
-                await target.localStorage.commitFile(
-                  tempThumbnailPath,
-                  thumbnailStorageKey,
-                );
-                published = true;
-              }
-              client = await db.connect();
-              transactionOpen = true;
-              await client.query("BEGIN");
-
-              // 1. Serialize version allocation and prevent concurrent conflicting inserts for this media asset
-              await client.query(
-                `SELECT id FROM media_assets WHERE id = $1 FOR UPDATE;`,
-                [data.mediaAssetId],
-              );
-
-              // 2. Validate lease ownership and lock the processing job row at transaction start
-              const lockJobRes = await client.query<{ id: string }>(
-                `SELECT id FROM processing_jobs
-                 WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
-                 FOR UPDATE;`,
-                [data.jobId, leaseToken],
-              );
-
-              if (!lockJobRes.rowCount || lockJobRes.rowCount === 0) {
-                throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion transaction could begin`,
-                );
-              }
-
-              // 3. Determine monotonic version for (media_asset_id, logical_key)
-              const versionRes = await client.query<{ next_version: string }>(
-                `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
-                 FROM media_outputs
-                 WHERE media_asset_id = $1 AND logical_key = $2;`,
-                [data.mediaAssetId, logicalKey],
-              );
-              const nextVersion = parseInt(
-                versionRes.rows[0]?.next_version ?? "1",
-                10,
-              );
-
-              // 4. Demote existing current thumbnail outputs for this logical key
-              await client.query(
-                `UPDATE media_outputs
-                 SET is_current = false
-                 WHERE media_asset_id = $1 AND logical_key = $2 AND is_current = true;`,
-                [data.mediaAssetId, logicalKey],
-              );
-
-              // 5. Insert new current thumbnail output
-              await client.query(
-                `INSERT INTO media_outputs (
-                   id, media_asset_id, processing_job_id, output_type, logical_key,
-                   version, is_current, storage_key, mime_type, file_size_bytes,
-                   width, height, metadata, storage_destination_id, created_at
-                 ) VALUES (
-                   $1, $2, $3, 'thumbnail', $4,
-                   $5, true, $6, $7, $8,
-                   $9, $10, $11, $12, NOW()
-                 );`,
-                [
-                  outputId,
-                  data.mediaAssetId,
-                  data.jobId,
-                  logicalKey,
-                  nextVersion,
-                  thumbnailStorageKey,
-                  thumbResult.mimeType,
-                  thumbResult.fileSizeBytes,
-                  thumbResult.width,
-                  thumbResult.height,
-                  JSON.stringify({
-                    offset_seconds: thumbResult.timestamp,
-                    format: "jpeg",
-                  }),
-                  target.destinationId,
-                ],
-              );
-
-              // 6. Update media_assets metadata with thumbnail pointer
-              await client.query(
-                `UPDATE media_assets
-                 SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('thumbnail_output_id', $2::text),
-                     updated_at = NOW()
-                 WHERE id = $1 AND project_id = $3;`,
-                [data.mediaAssetId, outputId, data.projectId],
-              );
-
-              // Optional test hook before final state transition
-              if (options.onBeforeCompletionCommit) {
-                await options.onBeforeCompletionCommit(client);
-              }
-
-              // 7. FINAL STATE TRANSITION: Guarded completion update on processing_jobs
-              const completeJobResult = await client.query(
-                `UPDATE processing_jobs
-                 SET status = 'completed',
-                     lease_token = NULL,
-                     lease_expires_at = NULL,
-                     locked_by = NULL,
-                     completed_at = clock_timestamp()
-                 WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
-                 RETURNING id;`,
-                [data.jobId, leaseToken],
-              );
-
-              if (
-                !completeJobResult.rowCount ||
-                completeJobResult.rowCount === 0
-              ) {
-                throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion could be committed`,
-                );
-              }
-
-              // 8. Complete attempt record
-              await client.query(
-                `UPDATE job_attempts
-                 SET status = 'completed',
-                     completed_at = clock_timestamp()
-                 WHERE job_id = $1 AND attempt_number = $2 AND fencing_token = $3;`,
-                [data.jobId, claimedJob.current_attempt_number, leaseToken],
-              );
-
-              if (asset.processing_mode === "export") {
-                await settleExportAssetIfTerminal(
-                  client,
-                  data.mediaAssetId,
-                  data.projectId,
-                );
-              }
-
-              commitAttempted = true;
-              await client.query("COMMIT");
-              transactionOpen = false;
-            } catch (txErr) {
-              if (client && transactionOpen) {
-                try {
-                  await client.query("ROLLBACK");
-                  transactionOpen = false;
-                } catch {
-                  // Discard clients whose transaction state could not be settled.
-                }
-              }
-              if (published && !remotePublished && !commitAttempted) {
-                await target.localStorage
-                  .unlinkFile(thumbnailStorageKey)
+                  }
+                },
+                onBeforeCompletionCommit: options.onBeforeCompletionCommit,
+              });
+            } finally {
+              if (tempThumbnailPath) {
+                await target.scratchStorage
+                  .unlinkFile(tempThumbnailPath)
                   .catch(() => {});
               }
-              if (commitAttempted) {
-                const uncertain = new RetryProcessingError("Thumbnail commit outcome unknown; retry delivery");
-                uncertain.cause = txErr;
-                throw uncertain;
-              }
-              throw txErr;
-            } finally {
-              try {
-                client?.release(transactionOpen);
-              } finally {
-                if (tempThumbnailPath) {
-                  await target.scratchStorage
-                    .unlinkFile(tempThumbnailPath)
-                    .catch(() => {});
-                }
-                if (materializedSourcePath) {
-                  await target.scratchStorage
-                    .unlinkFile(materializedSourcePath)
-                    .catch(() => {});
-                }
+              if (materializedSourcePath) {
+                await target.scratchStorage
+                  .unlinkFile(materializedSourcePath)
+                  .catch(() => {});
               }
             }
           } else if (data.operation === "transcode") {
@@ -1044,12 +860,6 @@ export async function processJob(
               `transcode_${profile}`,
             );
 
-            let client: PoolClient | undefined;
-            let published = false;
-            let remotePublished = false;
-            let commitAttempted = false;
-            let commitConfirmed = false;
-            let transactionOpen = false;
             const assertOwnership = () => {
               lease?.assertOwned();
               if (options.signal?.aborted)
@@ -1079,233 +889,54 @@ export async function processJob(
               }
               lease?.assertOwned();
 
-              const outputPublisher = target.outputPublisher;
-              let outputIntent: OutputArtifactIntent | undefined;
-              if (outputPublisher) {
-                if (transcodeResult.mimeType !== "video/mp4") {
-                  throw new Error("Rendition output mime type must be video/mp4");
-                }
-                const outputSha256 = await computeFileSha256AndVerifySize(
-                  tempRenditionPath,
-                  transcodeResult.fileSizeBytes,
-                );
-                outputIntent = {
-                  projectId: data.projectId,
-                  mediaAssetId: data.mediaAssetId,
-                  outputId,
-                  outputType: "rendition",
-                  storageKey: renditionStorageKey,
-                  contentType: "video/mp4",
-                  fileSizeBytes: transcodeResult.fileSizeBytes,
-                  sha256: outputSha256,
-                };
-                if (!isValidOutputArtifactIntent(outputIntent)) {
-                  throw new Error("Invalid rendition output artifact intent");
-                }
-              }
-              lease?.assertOwned();
-
-              // Refresh before the short, fenced completion transaction.
-              await lease?.prepareCompletion();
-
-              // Atomically place rendition in storage destination
-              assertOwnership();
-              if (outputPublisher && outputIntent) {
-                const publishTimeoutMs = computeRemoteIoTimeoutMs({
-                  leaseDurationMs,
-                  remainingLeaseMs: lease
+              await completePublishedOutput({
+                db,
+                outputType: "rendition",
+                target,
+                projectId: data.projectId,
+                mediaAssetId: data.mediaAssetId,
+                jobId: data.jobId,
+                attemptNumber: claimedJob.current_attempt_number,
+                leaseToken,
+                processingMode: asset.processing_mode,
+                outputId,
+                logicalKey,
+                storageKey: renditionStorageKey,
+                tempFilePath: tempRenditionPath,
+                mimeType: transcodeResult.mimeType,
+                fileSizeBytes: transcodeResult.fileSizeBytes,
+                width: transcodeResult.width,
+                height: transcodeResult.height,
+                metadata: {
+                  profile,
+                  video_codec: transcodeResult.videoCodec,
+                  audio_codec: transcodeResult.audioCodec,
+                  duration_seconds: transcodeResult.durationSeconds,
+                  bitrate_kbps: bitrateKbps,
+                },
+                leaseDurationMs,
+                getRemainingLeaseMs: () =>
+                  lease
                     ? lease.remainingMs()
                     : claimStartedAt + leaseDurationMs - performance.now(),
-                  configuredTimeoutMs: target.remoteIoTimeoutMs,
-                });
-                const verifiedOutputIntent = outputIntent;
-                await runBoundedRemoteIo({
-                  timeoutMs: publishTimeoutMs,
-                  operationName: "Rendition publication",
-                  signals: [lease?.signal, options.signal],
-                  run: async (ioSignal) => {
-                    await outputPublisher.publishOutput(
-                      tempRenditionPath,
-                      verifiedOutputIntent,
-                      { signal: ioSignal },
-                    );
-                  },
-                });
-                published = true;
-                remotePublished = true;
-              } else {
-                await target.localStorage.commitFile(
-                  tempRenditionPath,
-                  renditionStorageKey,
-                );
-                published = true;
-              }
-              assertOwnership();
-
-              // Commit output record and complete job in an atomic transaction guarded by fencing token and unexpired lease
-              client = await db.connect();
-              assertOwnership();
-              transactionOpen = true;
-              await client.query("BEGIN");
-
-              // 1. Serialize version allocation and prevent concurrent conflicting inserts for this media asset
-              await client.query(
-                `SELECT id FROM media_assets WHERE id = $1 FOR UPDATE;`,
-                [data.mediaAssetId],
-              );
-
-              // 2. Validate lease ownership and lock the processing job row at transaction start
-              const lockJobRes = await client.query<{ id: string }>(
-                `SELECT id FROM processing_jobs
-                 WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
-                 FOR UPDATE;`,
-                [data.jobId, leaseToken],
-              );
-
-              if (!lockJobRes.rowCount || lockJobRes.rowCount === 0) {
-                throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion transaction could begin`,
-                );
-              }
-
-              // 3. Determine monotonic version for (media_asset_id, logical_key)
-              const versionRes = await client.query<{ next_version: string }>(
-                `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
-                 FROM media_outputs
-                 WHERE media_asset_id = $1 AND logical_key = $2;`,
-                [data.mediaAssetId, logicalKey],
-              );
-              const nextVersion = parseInt(
-                versionRes.rows[0]?.next_version ?? "1",
-                10,
-              );
-
-              // 4. Demote existing current rendition outputs for this logical key
-              await client.query(
-                `UPDATE media_outputs
-                 SET is_current = false
-                 WHERE media_asset_id = $1 AND logical_key = $2 AND is_current = true;`,
-                [data.mediaAssetId, logicalKey],
-              );
-
-              // 5. Insert new current rendition output
-              await client.query(
-                `INSERT INTO media_outputs (
-                   id, media_asset_id, processing_job_id, output_type, logical_key,
-                   version, is_current, storage_key, mime_type, file_size_bytes,
-                   width, height, metadata, storage_destination_id, created_at
-                 ) VALUES (
-                   $1, $2, $3, 'rendition', $4,
-                   $5, true, $6, 'video/mp4', $7,
-                   $8, $9, $10, $11, NOW()
-                 );`,
-                [
-                  outputId,
-                  data.mediaAssetId,
-                  data.jobId,
-                  logicalKey,
-                  nextVersion,
-                  renditionStorageKey,
-                  transcodeResult.fileSizeBytes,
-                  transcodeResult.width,
-                  transcodeResult.height,
-                  JSON.stringify({
-                    profile,
-                    video_codec: transcodeResult.videoCodec,
-                    audio_codec: transcodeResult.audioCodec,
-                    duration_seconds: transcodeResult.durationSeconds,
-                    bitrate_kbps: bitrateKbps,
-                  }),
-                  target.destinationId,
-                ],
-              );
-
-              // 6. Optional test hook before final state transition
-              if (options.onBeforeCompletionCommit) {
-                await options.onBeforeCompletionCommit(client);
-              }
-
-              assertOwnership();
-              // 7. FINAL STATE TRANSITION: Guarded completion update on processing_jobs
-              const completeJobResult = await client.query(
-                `UPDATE processing_jobs
-                 SET status = 'completed',
-                     lease_token = NULL,
-                     lease_expires_at = NULL,
-                     locked_by = NULL,
-                     completed_at = clock_timestamp()
-                 WHERE id = $1 AND lease_token = $2 AND status = 'processing' AND lease_expires_at >= clock_timestamp()
-                 RETURNING id;`,
-                [data.jobId, leaseToken],
-              );
-
-              if (
-                !completeJobResult.rowCount ||
-                completeJobResult.rowCount === 0
-              ) {
-                throw new RetryProcessingError(
-                  `Worker lease expired or was revoked for job "${data.jobId}" before completion could be committed`,
-                );
-              }
-
-              // 8. Complete attempt record
-              await client.query(
-                `UPDATE job_attempts
-                 SET status = 'completed',
-                     completed_at = clock_timestamp()
-                 WHERE job_id = $1 AND attempt_number = $2 AND fencing_token = $3;`,
-                [data.jobId, claimedJob.current_attempt_number, leaseToken],
-              );
-
-              if (asset.processing_mode === "export") {
-                await settleExportAssetIfTerminal(
-                  client,
-                  data.mediaAssetId,
-                  data.projectId,
-                );
-              }
-
-              assertOwnership();
-              // A lost COMMIT acknowledgement is not proof of rollback.
-              commitAttempted = true;
-              await client.query("COMMIT");
-              commitConfirmed = true;
-              transactionOpen = false;
-            } catch (txErr) {
-              if (client && transactionOpen) {
-                try {
-                  await client.query("ROLLBACK");
-                  transactionOpen = false;
-                } catch {
-                  // Destroy a connection whose transaction state is unknown.
-                }
-              }
-              // Our unique output cannot be referenced by a commit we never attempted.
-              if (published && !remotePublished && !commitAttempted) {
-                await target.localStorage
-                  .unlinkFile(renditionStorageKey)
-                  .catch(() => {});
-              }
-              if (commitAttempted && !commitConfirmed) {
-                const uncertain = new RetryProcessingError(
-                  "Rendition commit outcome unknown; retry delivery",
-                );
-                uncertain.cause = txErr;
-                throw uncertain;
-              }
-              throw txErr;
+                signals: [lease?.signal, options.signal],
+                prepareCompletion: lease
+                  ? () => {
+                      lease.assertOwned();
+                      return lease.prepareCompletion();
+                    }
+                  : undefined,
+                assertOwnership,
+                onBeforeCompletionCommit: options.onBeforeCompletionCommit,
+              });
             } finally {
-              try {
-                client?.release(transactionOpen);
-              } finally {
+              await target.scratchStorage
+                .unlinkFile(tempRenditionPath)
+                .catch(() => {});
+              if (materializedSourcePath) {
                 await target.scratchStorage
-                  .unlinkFile(tempRenditionPath)
+                  .unlinkFile(materializedSourcePath)
                   .catch(() => {});
-                if (materializedSourcePath) {
-                  await target.scratchStorage
-                    .unlinkFile(materializedSourcePath)
-                    .catch(() => {});
-                }
               }
             }
           } else {

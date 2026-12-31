@@ -9,6 +9,7 @@ import {
   rm,
 } from "node:fs/promises";
 import { join, dirname } from "node:path";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import type { Pool } from "pg";
 import type { Job } from "bullmq";
@@ -482,3 +483,231 @@ it(
     }
   },
 );
+
+for (const outputCase of [
+  { operation: "generate_thumbnail" as const, processingMode: "hosted" as const },
+  { operation: "generate_thumbnail" as const, processingMode: "export" as const },
+  { operation: "transcode" as const, processingMode: "hosted" as const },
+  { operation: "transcode" as const, processingMode: "export" as const },
+]) {
+  it(`preserves completion SQL order, args, and export settlement for ${outputCase.operation} (${outputCase.processingMode})`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "lumen-completion-sql-"));
+    const storage = new LocalStorageService(directory);
+    await storage.init();
+    await writeFile(storage.resolvePath("source.mp4"), "input");
+    const txCalls: Array<{ sql: string; values: unknown[] }> = [];
+    let leaseToken = "";
+    const db = {
+      query: async (sql: string | { text: string; values: unknown[] }, values?: unknown[]) => {
+        if (typeof sql !== "string") return { rowCount: 1, rows: [{ id: "job" }] };
+        if (sql.includes("RETURNING id, project_id")) {
+          leaseToken = String(values?.[2]);
+          return { rowCount: 1, rows: [{ id: "job", current_attempt_number: 2 }] };
+        }
+        if (sql.includes("SELECT id, project_id, storage_key")) {
+          return {
+            rows: [
+              {
+                id: "asset",
+                project_id: "project",
+                storage_key: "source.mp4",
+                storage_destination_id: null,
+                status: "ready",
+                processing_mode: outputCase.processingMode,
+                duration_seconds: "1",
+                audio_codec: "aac",
+                metadata: {},
+              },
+            ],
+          };
+        }
+        return { rowCount: 1, rows: [] };
+      },
+      connect: async () => ({
+        query: async (sql: string, values: unknown[] = []) => {
+          txCalls.push({ sql, values });
+          if (sql.includes("MAX(version)")) return { rows: [{ next_version: "3" }] };
+          return { rowCount: 1, rows: [{ id: "job" }] };
+        },
+        release: () => {},
+      }),
+    } as unknown as Pool;
+    const job = {
+      name: outputCase.operation,
+      data: {
+        jobId: "job",
+        projectId: "project",
+        mediaAssetId: "asset",
+        operation: outputCase.operation,
+        parameters:
+          outputCase.operation === "transcode"
+            ? { profile: "360p", targetWidth: 640, targetHeight: 360, bitrateKbps: 800 }
+            : {},
+      },
+    } as unknown as Job<LumenJobPayload, LumenJobResult>;
+    try {
+      const result = await processJob(job, db, {
+        storageService: storage,
+        ffmpegService: {
+          extractThumbnail: async (_input: string, output: string) => {
+            await writeFile(output, "thumb");
+            return { width: 320, height: 180, fileSizeBytes: 5, mimeType: "image/jpeg", timestamp: 0.25 };
+          },
+        } as unknown as FFmpegService,
+        transcodingService: {
+          transcodeVideo: async ({ outputFilePath }: { outputFilePath: string }) => {
+            await writeFile(outputFilePath, "video");
+            return {
+              width: 640,
+              height: 360,
+              fileSizeBytes: 5,
+              mimeType: "video/mp4",
+              videoCodec: "h264",
+              audioCodec: "aac",
+              durationSeconds: 1.5,
+            };
+          },
+        } as unknown as TranscodingService,
+      });
+      assert.equal("status" in result && result.status, "completed");
+
+      const labels = txCalls.map(({ sql }) => {
+        if (sql === "BEGIN") return "begin";
+        if (sql.includes("FROM media_assets WHERE id = $1 FOR UPDATE")) return "lock_asset";
+        if (sql.includes("FROM processing_jobs") && sql.includes("FOR UPDATE")) return "lock_job";
+        if (sql.includes("MAX(version)")) return "next_version";
+        if (sql.includes("UPDATE media_outputs")) return "demote_current";
+        if (sql.includes("INSERT INTO media_outputs")) return "insert_output";
+        if (sql.includes("thumbnail_output_id")) return "update_thumb_meta";
+        if (sql.includes("UPDATE processing_jobs") && sql.includes("SET status = 'completed'")) return "complete_job";
+        if (sql.includes("UPDATE job_attempts")) return "complete_attempt";
+        if (sql.includes("SET export_settled_at")) return "settle_export";
+        if (sql === "COMMIT") return "commit";
+        return sql;
+      });
+      const expected = [
+        "begin",
+        "lock_asset",
+        "lock_job",
+        "next_version",
+        "demote_current",
+        "insert_output",
+        ...(outputCase.operation === "generate_thumbnail" ? ["update_thumb_meta"] : []),
+        "complete_job",
+        "complete_attempt",
+        ...(outputCase.processingMode === "export" ? ["settle_export"] : []),
+        "commit",
+      ];
+      assert.deepEqual(labels, expected);
+
+      for (const label of ["lock_job", "complete_job"]) {
+        const { sql, values } = txCalls[labels.indexOf(label)]!;
+        assert.match(sql, /WHERE id = \$1 AND lease_token = \$2 AND status = 'processing' AND lease_expires_at >= clock_timestamp\(\)/);
+        assert.deepEqual(values, ["job", leaseToken]);
+      }
+
+      const insertCall = txCalls.find((c) => c.sql.includes("INSERT INTO media_outputs"))!;
+      if (outputCase.operation === "generate_thumbnail") {
+        assert.equal(insertCall.values.length, 12);
+        assert.equal(insertCall.values[4], 3);
+        assert.equal(insertCall.values[6], "image/jpeg");
+        assert.deepEqual(JSON.parse(String(insertCall.values[10])), {
+          offset_seconds: 0.25,
+          format: "jpeg",
+        });
+        assert.equal(insertCall.values[11], null);
+        const thumbMetaCall = txCalls.find((c) => c.sql.includes("thumbnail_output_id"))!;
+        assert.deepEqual(thumbMetaCall.values, ["asset", insertCall.values[0], "project"]);
+      } else {
+        assert.equal(insertCall.values.length, 11);
+        assert.match(insertCall.sql, /'video\/mp4'/);
+        assert.equal(insertCall.values[4], 3);
+        assert.equal(insertCall.values[6], 5);
+        assert.deepEqual(JSON.parse(String(insertCall.values[9])), {
+          profile: "360p",
+          video_codec: "h264",
+          audio_codec: "aac",
+          duration_seconds: 1.5,
+          bitrate_kbps: 800,
+        });
+        assert.equal(insertCall.values[10], null);
+      }
+
+      const completeAttempt = txCalls.find((c) => c.sql.includes("UPDATE job_attempts"))!;
+      assert.deepEqual(completeAttempt.values, ["job", 2, leaseToken]);
+      const settleExport = txCalls.find((c) => c.sql.includes("SET export_settled_at"));
+      if (outputCase.processingMode === "export") {
+        assert.deepEqual(settleExport?.values, ["asset", "project"]);
+      } else {
+        assert.equal(settleExport, undefined);
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+it("thumbnail cancellation during remote publication skips the completion transaction and cleans scratch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "lumen-thumb-cancel-"));
+  const storage = new LocalStorageService(directory);
+  await storage.init();
+  const projectId = randomUUID();
+  const mediaAssetId = randomUUID();
+  const jobId = randomUUID();
+  await writeFile(storage.resolvePath("source.mp4"), "input");
+  const cancellation = new AbortController();
+  let dbConnected = false;
+  let publisherCalled = false;
+  const db = {
+    query: async (sql: string) => {
+      if (sql.includes("RETURNING id, project_id")) {
+        return { rowCount: 1, rows: [{ id: jobId, current_attempt_number: 1 }] };
+      }
+      if (sql.includes("SELECT id, project_id, storage_key")) {
+        return {
+          rows: [{ id: mediaAssetId, project_id: projectId, storage_key: "source.mp4", duration_seconds: "1" }],
+        };
+      }
+      return { rowCount: 1, rows: [] };
+    },
+    connect: async () => {
+      dbConnected = true;
+      throw new Error("should not connect");
+    },
+  } as unknown as Pool;
+  const job = {
+    name: "generate_thumbnail",
+    data: { jobId, projectId, mediaAssetId, operation: "generate_thumbnail" },
+  } as unknown as Job<LumenJobPayload, LumenJobResult>;
+  try {
+    await assert.rejects(
+      processJob(job, db, {
+        storageService: storage,
+        signal: cancellation.signal,
+        outputPublisher: {
+          publishOutput: async () => {
+            publisherCalled = true;
+            cancellation.abort();
+            return { tempFileConsumed: false };
+          },
+        },
+        ffmpegService: {
+          extractThumbnail: async (_input: string, output: string) => {
+            await writeFile(output, "thumb");
+            return { width: 320, height: 180, fileSizeBytes: 5, mimeType: "image/jpeg", timestamp: 0.25 };
+          },
+        } as unknown as FFmpegService,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof RetryProcessingError);
+        assert.equal(err.message, "Thumbnail publication cancelled");
+        return true;
+      },
+    );
+    assert.equal(publisherCalled, true);
+    assert.equal(dbConnected, false);
+    assert.deepEqual(await readdir(storage.getTempDir()), []);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
