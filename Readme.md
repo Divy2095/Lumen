@@ -1,175 +1,106 @@
 # Lumen
 
-Lumen is an API-first media processing backend. Developers register and upload
-MP4 video, then retrieve processing state, thumbnails, and lower-resolution MP4
-renditions. Processing runs asynchronously through a PostgreSQL transactional
-outbox, Redis/BullMQ publisher, and background workers.
+Lumen is a media processing API for applications that handle video. Send it an MP4 and get back video metadata, a JPEG thumbnail, and smaller MP4 versions for playback. Your app decides who can upload and watch each video.
 
-Milestone 3.5.3 implements rotation-aware transcoding without upscaling, validated
-H.264/AAC output, renewed/fenced leases, safe redelivery, and contained local storage.
-This is development software, not a production-readiness claim.
+Use Lumen to add video processing to a course platform, media library, or internal tool. The [Lumen Web repository](https://github.com/Divy2095/lumen-web) contains the developer dashboard and Playground.
 
-Milestone 3.6 adds local operator-controlled project provisioning and API-key
-issuance, metadata listing, revocation, and staged rotation.
+## How it works
 
-## Requirements
+```mermaid
+flowchart LR
+    A["Your app server"] -->|"Register and upload MP4"| B["Lumen API"]
+    B -->|"Save original"| S[("Private S3 or local disk")]
+    B -->|"Record asset and jobs"| P[("PostgreSQL")]
+    P --> O["Outbox publisher"]
+    O --> Q["Redis / BullMQ"]
+    Q --> W["FFmpeg worker"]
+    S -->|"Read original"| W
+    W -->|"Save thumbnail and MP4 renditions"| S
+    W -->|"Record results"| P
+    A -->|"Check status and request outputs"| B
+    S -->|"Stream requested output"| B
+```
 
-- Node.js 24+ and npm; dependencies are locked in package-lock.json.
-- PostgreSQL 17 and Redis 7.
-- FFmpeg and FFprobe on PATH, or literal paths in FFMPEG_PATH/FFPROBE_PATH.
-- FFmpeg H.264 encoding (libx264 preferred, libopenh264 fallback), AAC, MP4,
-  MPEG-4 decoding, and JPEG support.
-- Docker Compose, or a working Podman-compatible Docker context, for containerized
-  infrastructure. The application itself runs on the host for local development.
+Uploading and processing are separate steps. Once the upload succeeds, your app can check the status of each output and download it as soon as it’s ready. Lumen supports 360p, 480p, 720p, and 1080p profiles, preserves the source aspect ratio, and skips profiles that would not make the source smaller. MP4 rendition downloads support byte ranges for seeking.
 
-## Local development
+## Choose how to keep your videos
 
-The [local development launcher](scripts/dev-stack.sh) starts the development
-services and Lumen Web. The manual steps below cover first-time setup and
-provisioning. Use disposable infrastructure for integration tests.
-Development Compose persists data and publishes PostgreSQL/Redis only on loopback.
-
-1. Run `npm ci`.
-2. Copy `.env.example` to `.env`; replace both database-password placeholders with
-   your chosen matching credential. Do not commit .env or reuse test credentials.
-   For an existing cluster, editing .env does not rotate its database password.
-3. Choose an available engine/context. For example, use `docker --context rootless`
-   in place of `docker` when that context points to your Podman socket. Check the
-   selected engine before running any infrastructure command.
-4. Start development services with
-   `docker compose --env-file .env -f compose.yaml up -d`.
-5. Review `npm run db:migrate:status`, then explicitly apply pending migrations
-   with `npm run db:migrate`. If the Windows npm install supplies a shell shim
-   at `node_modules/.bin/node-pg-migrate`, use
-   `node --env-file-if-exists=.env node_modules/node-pg-migrate/bin/node-pg-migrate.js up`.
-   Order: `001_initial_schema.sql`, then
-   `002_add_transcoding_config.sql`, `003_webhook_contract.sql`, then
-   `004_webhook_encryption_key_metadata.sql`. Migrations 003/004
-   prepare webhook contracts and encryption metadata; signed delivery is not implemented
-   yet and their Down paths deliberately refuse to discard new history. Do not
-   execute SQL files wholesale because they also contain destructive Down sections.
-   `db:migrate:down` requires deliberate authorization. Use the disposable
-   integration workflow to reset a test database.
-6. From a private interactive terminal, create ownership metadata and a project:
-   `npm run provision -- project:create --database lumen --role lumen --name "Example project" --email developer@example.com`.
-   Record the returned account/project UUIDs. Email ownership is not verified.
-7. Issue a key using the actual returned project UUID:
-   `npm run provision -- key:issue --database lumen --role lumen --project-id '<project-uuid>' --name "Development"`.
-   Replace the quoted placeholder. Check the displayed database target and type the
-   requested confirmation. The key is shown once after confirmed persistence;
-   save it securely. Keys expire in 90 days unless an explicit override is supplied.
-8. In separate terminals run `npm run dev`, `npm run outbox:publisher`, and
-   `npm run worker`. All three load .env and must use the same database and Redis.
-
-Use the **same absolute STORAGE_BASE_DIR** for API and workers. Run from the
-repository root when relying on the relative `storage` default. Workers must see
-uploaded originals and share the same filesystem as API delivery. `.tmp` and final
-files must support same-filesystem hard links; no copy fallback is implemented.
-Keep the root and its ancestors service-controlled. S3 storage is not implemented.
-
-HOST defaults to 0.0.0.0 and PORT to 3000; set HOST=127.0.0.1 for local-only access.
-Check `/health` for liveness and `/ready` for database readiness.
-
-## HTTP API and authentication
-
-Project API keys are accepted as `Authorization: Bearer <key>` or `X-API-Key`.
-Expired/revoked keys and inactive projects are rejected. Only key hashes are stored.
-Provisioning is supported through `npm run provision -- --help`. Operator database
-access is separate from media API-key authentication: possessing a project key
-does not grant database access or permission to provision credentials. Provisioning
-needs PostgreSQL only; the processing API additionally needs the services above.
-The media API does not offer public project or key management. The separate
-Clerk browser API accepts Clerk session tokens for project lookup, media
-registration, status, and thumbnail retrieval.
-An operator must link the Clerk identity to an existing account; signing in does
-not provision a Lumen project. The local playground uses this API for metadata
-and thumbnails and disables transcoding for its uploads.
-
-The CLI supports `project:create`, `project:list`, `key:issue`, `key:list`,
-`key:revoke`, and `key:rotate`. Writes require interactive stdin/stdout and typed
-confirmation. There is no unattended write/secret-output mode. Explicit
-`--no-expiry` opts into a non-expiring key; `--expires-at` chooses a future UTC
-timestamp. Rotation leaves the predecessor valid until explicitly revoked.
-
-| Endpoint | Authorization / behavior |
+| Mode | Who stores and serves the finished video |
 | --- | --- |
-| GET /health | Public liveness |
-| GET /ready | Public database readiness |
-| POST /v1/media | Project key; register original_filename, video/mp4 mime_type, file_size_bytes; optional transcoding configuration |
-| PUT /v1/media/:id/upload | Returned single-use upload token as Bearer authorization; raw MP4 bytes, maximum 100 MiB |
-| GET /v1/media/:id | Project key; asset and thumbnail/rendition state |
-| GET /v1/media/:id/thumbnail | Project key; generated JPEG |
-| GET /v1/media/:id/renditions/:profile | Project key; complete generated MP4, never HTTP 206 |
+| **Hosted** | Lumen stores the original and outputs in its configured storage. Your app requests playback through Lumen. |
+| **Process and Export** | Lumen processes the video. Your app downloads the outputs, saves them to its own storage, and serves playback from there. |
 
-Profiles are 360p, 480p, 720p, and 1080p bounding boxes. Rotation and aspect ratio
-influence actual dimensions; profiles that would not reduce the source are skipped.
-Registration accepts `transcoding: { enabled?: boolean, profiles?: string[] }`;
-false disables transcoding, and an empty profile list requests none.
+Hosted mode is the default. For export projects, ready files can be downloaded immediately and remain available for **24 hours after processing finishes**. Keep your own copy of the original before uploading. Confirm each output after saving it to your storage. Confirmation leaves the download window in place. Run the export cleanup worker to remove temporary originals and expired outputs.
 
-Rendition IDs are validated as UUIDs (malformed IDs return 400). Missing/inaccessible
-assets, unsupported/unconfigured profiles, and missing files return 404; unfinished
-or failed renditions return distinct 409 errors. Valid requests require project
-ownership. Successful rendition responses use `video/mp4`, complete Content-Length,
-and `Cache-Control: no-store`. Range requests receive the full 200 response;
-Accept-Ranges and Content-Range are not advertised. Byte-range support is not implemented.
+Lumen supports local filesystem storage and private Amazon S3 buckets. Each upload keeps its recorded storage destination when the project’s default changes.
 
-## Tests and verification
+## Run Lumen locally
 
-- `npm run typecheck`: strict TypeScript checking.
-- `npm test`: complete classified database-free suite, with real test/ assertion
-  counting and process isolation. Includes small real FFmpeg/FFprobe tests; binaries
-  must be available. No .env is loaded and no live PostgreSQL/Redis is required.
-- `test:integration:check`, `test:integration:migrate`, and `test:integration`:
-  guarded commands for disposable test infrastructure. Use the settings in
-  [`.env.integration.example`](.env.integration.example). Starting infrastructure
-  and destructive test setup require explicit authorization.
+You’ll need **Node.js 24+**, npm, **FFmpeg and FFprobe**, and Docker Compose to run PostgreSQL and Redis. Run the commands below from the repository root.
 
-Batch 4B historically passed **336 integration
-cases and 2,239 assertion calls**, with zero failures/skips after two stale test
-assertions were corrected. Migrations 001/002 and the complete authenticated HTTP
-upload → outbox → BullMQ → worker → rendition flow were verified. Its project was
-removed and development resources preserved. Final HTTP/documentation corrections
-postdate that run; the full integration suite was not rerun during 3.5.3 finalization.
+Install dependencies and copy the example configuration:
 
-Milestone 3.6 Batch 3 subsequently verified the updated tree in a fresh disposable
-project: **420 cases across 29 files and 2,858 assertion calls**, zero failures or
-skips. Its 15 focused provisioning cases (94 assertion calls) exercised real
-PostgreSQL transactions and both lock orderings, existing API authentication and
-tenant isolation, and CLI reads/redirected-write refusal. Successful interactive
-CLI secret delivery was not exercised against a live database. Batch 4A adds
-documentation/security review and database-free verification, not another full
-integration run.
+```bash
+npm ci
+cp .env.example .env
+```
 
-Rootless Podman compatibility includes an internal network without published test
-ports, tmpfs data, a private SELinux label on the test-only init-script mount, and
-Podman-compatible runner tmpfs options.
+In PowerShell, use `Copy-Item .env.example .env` for the copy step. Set `POSTGRES_PASSWORD` and `PGPASSWORD` to the same password in `.env`. Set `STORAGE_BACKEND=local` to try Lumen without an AWS account. When using S3, supply the bucket, region, and expected bucket owner using the settings in [`.env.example`](.env.example).
 
-## Limitations and roadmap
+Start the database and queue, then check and apply the migrations:
 
-- Project onboarding is operator-controlled; signing in through Clerk does not
-  create an account mapping or project. Account emails are unverified metadata.
-- Rotation is staged and not idempotent: duplicate/concurrent rotations can create
-  separate replacements. No predecessor relationship is persisted.
-- Live successful PTY secret reveal remains a coverage gap. Terminal recording,
-  screen capture, and shoulder surfing are outside the CLI's protection.
-- The locked migration-tool dependency chain has three moderate npm audit findings
-  representing two underlying advisories. No automatic upgrade was applied.
-- Signed completion/failure webhooks remain in the MVP roadmap.
-- Range/206 support, HLS, resumable uploads, SDKs, S3, and usage analytics are planned.
-- Crash orphan reconciliation remains a proposal. Unknown COMMIT outcomes
-  preserve files conservatively.
-- Path containment assumes no hostile local writer racing filesystem operations.
-  Power-loss durability and production load/soak behavior are not verified.
-- Short-media integration success does not establish public-release readiness.
+```bash
+docker compose --env-file .env -f compose.yaml up -d --wait
+npm run db:migrate:status
+node --env-file-if-exists=.env node_modules/node-pg-migrate/bin/node-pg-migrate.js up
+```
 
-## Repository layout
+Run each of these in a separate terminal:
 
-- `src/modules`: authentication, health, ingestion, probing, profiles, transcoding.
-- `src/workers`: BullMQ worker, outbox publisher, lease ownership and retry handling.
-- `src/shared/storage`: contained local storage and atomic non-overwriting publication.
-- `src/test`: fail-closed integration safeguards, migration tooling, and test runner.
-- `migrations`: ordered PostgreSQL schema changes.
-- `infra/test`, `compose.test.yaml`: isolated disposable integration infrastructure.
+```bash
+npm run dev
+npm run outbox:publisher
+npm run worker
+```
 
-Operator webhook endpoint management is available through `npm run provision -- webhook:help`.
-This configures destinations and signing secrets; outbound delivery remains unimplemented.
+The API is available at `http://127.0.0.1:3000`. Open `/health` to check that the server is running and `/ready` to check its database connection. Export deployments also run `npm run export:cleanup` in a separate terminal.
+
+### Create a project and an API key
+
+From a private interactive terminal, create a project and use the returned project ID to issue a key:
+
+```bash
+npm run provision -- project:create --database lumen --role lumen --name "My project" --email developer@example.com
+npm run provision -- key:issue --database lumen --role lumen --project-id "<project-id>" --name "Development"
+```
+
+Replace `<project-id>` with the returned ID. Save the key when it’s displayed and keep it on your server. The browser should use your app’s own authentication and playback route.
+
+## Send your first video
+
+| Step | Request |
+| --- | --- |
+| Register a file | `POST /v1/media` with the filename, MIME type `video/mp4`, and file size in bytes. |
+| Upload it | `PUT /v1/media/:id/upload` with the raw MP4 bytes and the single-use token from registration. |
+| Check the results | `GET /v1/media/:id` and read `output_status` to see which outputs are ready. |
+| Download a thumbnail | `GET /v1/media/:id/thumbnail` |
+| Download a rendition | `GET /v1/media/:id/renditions/:profile`, for example `720p`. |
+| Confirm an export | `POST /v1/media/:id/export/confirm` after saving the output, with its `output_id` and `version`. |
+
+Use `Authorization: Bearer <project-key>` for registration, status, downloads, and confirmation. Use the **upload token** as the bearer credential for the upload itself. The upload limit is **100 MiB**.
+
+Use one of the SDKs from this repository:
+
+- [Node SDK](sdk/node) requires Node.js 24+ and can be used from source or a local tarball. See the [JavaScript example](sdk/node/examples/process-video.mjs) or the [TypeScript example](sdk/node/examples/process-video.mts).
+- [Python SDK](sdk/python) requires Python 3.11+ and has no runtime dependencies outside the standard library. See the [Python setup and example](sdk/python/README.md).
+
+Any server-side language can call the HTTP endpoints directly.
+
+## Development checks
+
+- `npm run typecheck` checks the backend’s TypeScript.
+- `npm test` runs database-free tests, including FFmpeg checks.
+- `npm --prefix sdk/node test` builds and tests the Node SDK.
+- The [integration Compose file](compose.test.yaml) uses disposable PostgreSQL, Redis, and local storage for pipeline tests.
+
+Lumen is under active development. Processing status is available through polling. Signed completion webhooks are not delivered by the current runtime.
