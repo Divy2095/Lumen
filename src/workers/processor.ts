@@ -55,6 +55,12 @@ import {
   settleExportAssetIfTerminal,
   settleExportAssetIfTerminalWithPool,
 } from "../modules/media/export-settlement.js";
+import {
+  defaultProcessingCapacityMetrics,
+  releaseProcessingCapacityIfTerminal,
+  releaseProcessingCapacityIfTerminalWithPool,
+  type ProcessingCapacityMetrics,
+} from "../modules/media/processing-capacity.js";
 
 export interface ProcessJobOptions {
   signal?: AbortSignal | undefined;
@@ -72,6 +78,7 @@ export interface ProcessJobOptions {
   onBeforeCompletionCommit?:
     | ((client: PoolClient) => Promise<void>)
     | undefined;
+  capacityMetrics?: ProcessingCapacityMetrics | undefined;
 }
 
 interface ResolvedJobStorageTarget {
@@ -307,6 +314,12 @@ export async function processJob(
                 db,
                 data.mediaAssetId,
                 data.projectId,
+              );
+              await releaseProcessingCapacityIfTerminalWithPool(
+                db,
+                data.mediaAssetId,
+                data.projectId,
+                { metrics: options.capacityMetrics },
               );
               return {
                 jobId: data.jobId,
@@ -632,7 +645,19 @@ export async function processJob(
                 );
               }
 
+              const capacityRelease = await releaseProcessingCapacityIfTerminal(
+                client,
+                data.mediaAssetId,
+                data.projectId,
+                { source: "direct" },
+              );
+
               await client.query("COMMIT");
+              if (capacityRelease.released && capacityRelease.reason) {
+                (
+                  options.capacityMetrics ?? defaultProcessingCapacityMetrics
+                ).recordRelease(capacityRelease.reason, "direct");
+              }
             } catch (txErr) {
               await client.query("ROLLBACK").catch(() => {});
               throw txErr;
@@ -773,6 +798,7 @@ export async function processJob(
                   }
                 },
                 onBeforeCompletionCommit: options.onBeforeCompletionCommit,
+                capacityMetrics: options.capacityMetrics,
               });
             } finally {
               if (tempThumbnailPath) {
@@ -928,6 +954,7 @@ export async function processJob(
                   : undefined,
                 assertOwnership,
                 onBeforeCompletionCommit: options.onBeforeCompletionCommit,
+                capacityMetrics: options.capacityMetrics,
               });
             } finally {
               await target.scratchStorage
@@ -996,6 +1023,12 @@ export async function processJob(
                 db,
                 data.mediaAssetId,
                 data.projectId,
+              );
+              await releaseProcessingCapacityIfTerminalWithPool(
+                db,
+                data.mediaAssetId,
+                data.projectId,
+                { metrics: options.capacityMetrics },
               );
             }
           }

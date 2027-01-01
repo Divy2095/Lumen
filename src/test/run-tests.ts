@@ -2,12 +2,14 @@ import { readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 
 const integration = new Set([
+  "plugins/rate-limit.integration.test.ts",
   "database/schema.test.ts",
   "modules/media/media.test.ts",
   "modules/media/upload-claims.integration.test.ts",
   "modules/media/upload-recovery.integration.test.ts",
   "modules/media/upload-expiration.integration.test.ts",
   "modules/media/process-and-export.integration.test.ts",
+  "modules/media/processing-capacity.integration.test.ts",
   "database/webhook-schema.integration.test.ts",
   "database/webhook-encryption.integration.test.ts",
   "modules/webhooks/webhook-management.integration.test.ts",
@@ -27,6 +29,7 @@ const safe = new Set([
   "modules/media/output-status.test.ts",
   "modules/media/export-cleanup.service.test.ts",
   "modules/media/export-http.test.ts",
+  "modules/media/processing-capacity.test.ts",
   "modules/media/upload-publication.test.ts",
   "modules/media/upload-recovery.service.test.ts",
   "modules/media/upload-expiration.service.test.ts",
@@ -34,6 +37,7 @@ const safe = new Set([
   "config/redis.test.ts",
   "config/cors.test.ts",
   "modules/health/health.test.ts",
+  "plugins/rate-limit.test.ts",
   "modules/webhooks/webhook-contract.test.ts",
   "modules/webhooks/webhook-security.test.ts",
   "modules/webhooks/webhook-management.service.test.ts",

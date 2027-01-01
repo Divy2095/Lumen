@@ -116,7 +116,9 @@ export function createRedisConnection(
  * Safely closes an ioredis client connection, attempting graceful QUIT
  * before falling back to DISCONNECT.
  */
-export async function closeRedisConnection(client: Redis): Promise<void> {
+export async function closeRedisConnection(
+  client: Pick<Redis, "status" | "quit" | "disconnect">,
+): Promise<void> {
   if (client.status === "end") {
     return;
   }

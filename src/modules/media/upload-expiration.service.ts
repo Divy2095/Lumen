@@ -66,25 +66,40 @@ const eligibilitySql = `
   FROM media_assets WHERE project_id = $1 AND id = $2`;
 
 const expirationSql = `
-  WITH cutoff AS MATERIALIZED (SELECT clock_timestamp() AS expiration_time)
-  UPDATE media_assets AS asset
-  SET status = 'failed', updated_at = cutoff.expiration_time,
-      metadata = jsonb_set(
-        COALESCE(asset.metadata, '{}'::jsonb), '{lumen_upload_expiration}',
-        jsonb_build_object(
-          'operation_id', $4::uuid, 'claim_id', $3::uuid,
-          'expired_at', to_char(cutoff.expiration_time AT TIME ZONE 'UTC',
-                               'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-          'reason', 'upload_claim_expired'
+  WITH cutoff AS MATERIALIZED (SELECT clock_timestamp() AS expiration_time),
+  updated AS (
+    UPDATE media_assets AS asset
+    SET status = 'failed', updated_at = cutoff.expiration_time,
+        metadata = jsonb_set(
+          COALESCE(asset.metadata, '{}'::jsonb), '{lumen_upload_expiration}',
+          jsonb_build_object(
+            'operation_id', $4::uuid, 'claim_id', $3::uuid,
+            'expired_at', to_char(cutoff.expiration_time AT TIME ZONE 'UTC',
+                                 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+            'reason', 'upload_claim_expired'
+          )
         )
-      )
-  FROM cutoff
-  WHERE asset.project_id = $1 AND asset.id = $2 AND asset.status = 'uploading'
-    AND asset.upload_claim_id IS NOT NULL AND asset.upload_claim_id = $3::uuid
-    AND asset.upload_claim_deadline_at IS NOT NULL
-    AND asset.upload_claim_deadline_at <= cutoff.expiration_time
-    AND ${usableMetadata}
-  RETURNING asset.metadata #>> '{lumen_upload_expiration,expired_at}' AS expired_at`;
+    FROM cutoff
+    WHERE asset.project_id = $1 AND asset.id = $2 AND asset.status = 'uploading'
+      AND asset.upload_claim_id IS NOT NULL AND asset.upload_claim_id = $3::uuid
+      AND asset.upload_claim_deadline_at IS NOT NULL
+      AND asset.upload_claim_deadline_at <= cutoff.expiration_time
+      AND ${usableMetadata}
+    RETURNING asset.id, asset.project_id,
+              asset.metadata #>> '{lumen_upload_expiration,expired_at}' AS expired_at
+  ),
+  released AS (
+    UPDATE processing_capacity_reservations r
+    SET released_at = GREATEST(r.acquired_at, cutoff.expiration_time),
+        release_reason = 'upload_expired',
+        updated_at = cutoff.expiration_time
+    FROM updated u, cutoff
+    WHERE r.media_asset_id = u.id
+      AND r.project_id = u.project_id
+      AND r.released_at IS NULL
+    RETURNING r.media_asset_id
+  )
+  SELECT expired_at FROM updated`;
 
 async function eligibility(
   db: UploadExpirationSession["db"],

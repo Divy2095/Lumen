@@ -582,6 +582,7 @@ for (const outputCase of [
         if (sql.includes("UPDATE processing_jobs") && sql.includes("SET status = 'completed'")) return "complete_job";
         if (sql.includes("UPDATE job_attempts")) return "complete_attempt";
         if (sql.includes("SET export_settled_at")) return "settle_export";
+        if (sql.includes("UPDATE processing_capacity_reservations")) return "release_capacity";
         if (sql === "COMMIT") return "commit";
         return sql;
       });
@@ -596,6 +597,7 @@ for (const outputCase of [
         "complete_job",
         "complete_attempt",
         ...(outputCase.processingMode === "export" ? ["settle_export"] : []),
+        "release_capacity",
         "commit",
       ];
       assert.deepEqual(labels, expected);

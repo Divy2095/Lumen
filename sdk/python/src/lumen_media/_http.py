@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import errno
 import http.client
 import json
@@ -23,6 +25,7 @@ from .errors import LumenError
 CHUNK_SIZE = 65_536
 MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
+MAX_RETRY_AFTER_SECONDS = 2_147_483.647
 
 NO_WRITE = object()
 
@@ -190,6 +193,29 @@ def _read_api_error_code(
     return None
 
 
+def _parse_retry_after(headers: http.client.HTTPMessage) -> float | None:
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    trimmed = raw.strip()
+    if not trimmed or trimmed.startswith("-"):
+        return None
+    if DIGITS_RE.fullmatch(trimmed):
+        try:
+            seconds = float(int(trimmed))
+        except (ValueError, OverflowError):
+            return MAX_RETRY_AFTER_SECONDS
+        return min(seconds, MAX_RETRY_AFTER_SECONDS)
+    try:
+        parsed = parsedate_to_datetime(trimmed)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+    return min(max(0.0, delta), MAX_RETRY_AFTER_SECONDS)
+
+
 def _raise_for_error_status(
     guard: _SocketDeadlineGuard,
     response: http.client.HTTPResponse,
@@ -204,12 +230,14 @@ def _raise_for_error_status(
     ):
         raise uncertain_error(write_asset_id)
 
+    retry_after = _parse_retry_after(response.headers) if status in (429, 503) else None
     api_code = _read_api_error_code(guard, response)
     raise LumenError(
         "http_error",
         f"Lumen returned HTTP {status}.",
         status=status,
         api_code=api_code,
+        retry_after=retry_after,
     )
 
 

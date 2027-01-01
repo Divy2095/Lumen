@@ -1,7 +1,15 @@
 import type { FastifyPluginAsync } from "fastify";
 import { pipeline } from "node:stream/promises";
 import { MediaService } from "./media.service.js";
-import { UploadNotCommittedError } from "./media.types.js";
+import {
+  UploadClaimOutcomeUnknownError,
+  UploadNotCommittedError,
+} from "./media.types.js";
+import {
+  defaultProcessingCapacityMetrics,
+  type ProcessingCapacityMetrics,
+} from "./processing-capacity.js";
+import { getProcessingCapacityConfig } from "../../config/processing-capacity.js";
 import { Mp4StreamInspector } from "./mp4-validator.js";
 import {
   createLocalOriginalUploadPublisher,
@@ -32,12 +40,20 @@ import {
   deliverThumbnailFile,
   resolveDeliveryBackend,
 } from "./rendition-delivery.js";
+import {
+  enforceRateLimit,
+  normalizeClientIp,
+  preAuthRateLimit,
+  projectRateLimit,
+} from "../../plugins/rate-limit.js";
 
 export interface MediaRoutesOptions {
   storageRuntime?: StorageRuntime;
   originalPublisher?: OriginalUploadPublisher;
   objectReader?: ObjectStorageReader;
   publicationTimeoutMs?: number;
+  maxActiveVideosPerProject?: number | undefined;
+  capacityMetrics?: ProcessingCapacityMetrics | undefined;
 }
 
 function resolveUploadBackend(
@@ -77,7 +93,15 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
   fastify,
   options,
 ) => {
-  const mediaService = new MediaService(fastify.db, options.storageRuntime);
+  const capacityConfig = getProcessingCapacityConfig({
+    maxActiveVideosPerProject: options.maxActiveVideosPerProject,
+  });
+  const capacityMetrics =
+    options.capacityMetrics ?? defaultProcessingCapacityMetrics;
+  const mediaService = new MediaService(fastify.db, options.storageRuntime, {
+    maxActiveVideosPerProject: capacityConfig.maxActiveVideosPerProject,
+    metrics: capacityMetrics,
+  });
   const fallbackOriginalPublisher =
     options.originalPublisher ??
     createLocalOriginalUploadPublisher(defaultStorageService);
@@ -102,10 +126,16 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
   fastify.get(
     "/v1/project",
     {
-      onRequest: async (_request, reply) => {
-        reply.header("Cache-Control", "no-store");
-      },
-      preHandler: [(fastify as any).authenticateApiKey],
+      onRequest: [
+        async (_request, reply) => {
+          reply.header("Cache-Control", "no-store");
+        },
+        preAuthRateLimit(fastify, false),
+      ],
+      preHandler: [
+        (fastify as any).authenticateApiKey,
+        projectRateLimit(fastify, "projectRead", false, (req) => req.project?.id),
+      ],
     },
     async (request, reply) => {
       const project = request.project!;
@@ -124,7 +154,11 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
   fastify.post(
     "/v1/media",
     {
-      preHandler: [(fastify as any).authenticateApiKey],
+      onRequest: [preAuthRateLimit(fastify, true)],
+      preHandler: [
+        (fastify as any).authenticateApiKey,
+        projectRateLimit(fastify, "mediaRegister", true, (req) => req.project?.id),
+      ],
       schema: {
         body: registrationBodySchema(),
       },
@@ -164,6 +198,18 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
 
   // PUT /v1/media/:id/upload (Direct streaming MP4 upload)
   fastify.put("/v1/media/:id/upload", async (request, reply) => {
+    // 0. Pre-auth IP admission before parsing headers, querying DB, or reading bytes.
+    if (
+      !(await enforceRateLimit(fastify, reply, {
+        bucket: "uploadIp",
+        subject: `ip:${normalizeClientIp(request.ip)}`,
+        failClosed: true,
+        closeOnReject: true,
+      }))
+    ) {
+      return;
+    }
+
     const { id: assetId } = request.params as { id: string };
     const storageConfig = getStorageConfig();
 
@@ -270,15 +316,48 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
       options.publicationTimeoutMs,
     );
 
-    // 5. Atomically claim the asset and consume upload token (pinning legacy NULL -> resolved ID).
-    const claimResult = await mediaService.claimUploadToken(
-      assetId,
-      rawUploadToken,
-      storageConfig.maxUploadDurationMs,
-      uploadTarget.publicationTimeoutMs,
-      expectedDestinationId,
-      uploadTarget.resolvedDestinationId,
-    );
+    // Project-scoped upload admission strictly before token consumption or reading bytes.
+    if (
+      !(await enforceRateLimit(fastify, reply, {
+        bucket: "uploadProject",
+        subject: `project:${preflight.asset.projectId}`,
+        failClosed: true,
+        closeOnReject: true,
+      }))
+    ) {
+      return;
+    }
+
+    // 5. Atomically lock project, check processing capacity, claim upload token, and reserve slot.
+    let claimResult: Awaited<ReturnType<MediaService["claimUploadToken"]>>;
+    try {
+      claimResult = await mediaService.claimUploadToken(
+        assetId,
+        rawUploadToken,
+        storageConfig.maxUploadDurationMs,
+        uploadTarget.publicationTimeoutMs,
+        expectedDestinationId,
+        uploadTarget.resolvedDestinationId,
+        preflight.asset.projectId,
+      );
+    } catch (claimErr) {
+      if (claimErr instanceof UploadClaimOutcomeUnknownError) {
+        fastify.log.error(
+          {
+            event: "processing_capacity.claim_outcome_unknown",
+            requestId: request.id,
+            projectId: preflight.asset.projectId,
+            assetId,
+          },
+          "Upload claim COMMIT outcome is unknown; returning 500 without opening writer",
+        );
+        return reply.status(500).send({
+          error: "internal_error",
+          message: "An internal error occurred during upload admission",
+        });
+      }
+      throw claimErr;
+    }
     if (!claimResult.claimed) {
       switch (claimResult.reason) {
         case "invalid_token":
@@ -296,6 +375,28 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
             error: "asset_already_uploaded",
             message: "This media asset has already been ingested",
           });
+        case "processing_capacity_exceeded": {
+          reply.header("Cache-Control", "no-store");
+          reply.header("Connection", "close");
+          fastify.log.info(
+            {
+              event: "processing_capacity.rejected",
+              requestId: request.id,
+              projectId: preflight.asset.projectId,
+              assetId,
+              reason: "processing_capacity_exceeded",
+              activeCount: claimResult.activeCount,
+              limit: claimResult.limit,
+              rejectionsTotal: capacityMetrics.snapshot().rejectionsTotal,
+            },
+            "Upload claim rejected due to project processing capacity; token preserved",
+          );
+          return reply.status(429).send({
+            error: "processing_capacity_exceeded",
+            message:
+              "Project has reached its active video processing capacity limit",
+          });
+        }
         case "in_progress_or_consumed":
         default:
           return reply.status(409).send({
@@ -307,6 +408,16 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
     }
 
     const asset = claimResult.asset;
+    fastify.log.info(
+      {
+        event: "processing_capacity.reserved",
+        requestId: request.id,
+        projectId: asset.projectId,
+        assetId: asset.id,
+        claimId: asset.claimId,
+      },
+      "Processing capacity slot reserved for upload claim",
+    );
     const pinnedDestinationId = asset.storageDestinationId ?? null;
     const expectedPinnedDestinationId =
       uploadTarget.resolvedDestinationId ?? expectedDestinationId;
@@ -703,7 +814,11 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
   fastify.get(
     "/v1/media/:id",
     {
-      preHandler: [(fastify as any).authenticateApiKey],
+      onRequest: [preAuthRateLimit(fastify, false)],
+      preHandler: [
+        (fastify as any).authenticateApiKey,
+        projectRateLimit(fastify, "mediaStatus", false, (req) => req.project?.id),
+      ],
     },
     async (request, reply) => {
       const project = request.project!;
@@ -725,10 +840,16 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
   fastify.post(
     "/v1/media/:id/export/confirm",
     {
-      onRequest: async (_request, reply) => {
-        reply.header("Cache-Control", "no-store");
-      },
-      preHandler: [(fastify as any).authenticateApiKey],
+      onRequest: [
+        async (_request, reply) => {
+          reply.header("Cache-Control", "no-store");
+        },
+        preAuthRateLimit(fastify, true),
+      ],
+      preHandler: [
+        (fastify as any).authenticateApiKey,
+        projectRateLimit(fastify, "projectWrite", true, (req) => req.project?.id),
+      ],
       schema: {
         params: assetIdParamsSchema,
         body: confirmExportOutputBodySchema,
@@ -780,7 +901,11 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
   fastify.get(
     "/v1/media/:id/thumbnail",
     {
-      preHandler: [(fastify as any).authenticateApiKey],
+      onRequest: [preAuthRateLimit(fastify, false)],
+      preHandler: [
+        (fastify as any).authenticateApiKey,
+        projectRateLimit(fastify, "mediaDelivery", false, (req) => req.project?.id),
+      ],
     },
     async (request, reply) => {
       const project = request.project!;
@@ -834,10 +959,16 @@ export const mediaRoutes: FastifyPluginAsync<MediaRoutesOptions> = async (
   fastify.get(
     "/v1/media/:id/renditions/:profile",
     {
-      onRequest: async (_request, reply) => {
-        reply.header("Cache-Control", "no-store");
-      },
-      preHandler: [(fastify as any).authenticateApiKey],
+      onRequest: [
+        async (_request, reply) => {
+          reply.header("Cache-Control", "no-store");
+        },
+        preAuthRateLimit(fastify, false),
+      ],
+      preHandler: [
+        (fastify as any).authenticateApiKey,
+        projectRateLimit(fastify, "mediaDelivery", false, (req) => req.project?.id),
+      ],
       schema: {
         params: {
           type: "object",

@@ -36,6 +36,7 @@ async function fixture(t: TestContext) {
     try {
       await pool.query("DELETE FROM outbox_events WHERE payload->>'mediaAssetId' = ANY($1::text[])", [assetIds]);
       await pool.query("DELETE FROM processing_jobs WHERE media_asset_id = ANY($1::uuid[])", [assetIds]);
+      await pool.query("DELETE FROM processing_capacity_reservations WHERE media_asset_id = ANY($1::uuid[])", [assetIds]);
       await pool.query("DELETE FROM media_assets WHERE id = ANY($1::uuid[])", [assetIds]);
       await pool.query("DELETE FROM projects WHERE id = ANY($1::uuid[])", [[projectId, otherProjectId]]);
       await pool.query("DELETE FROM accounts WHERE id = $1", [accountId]);

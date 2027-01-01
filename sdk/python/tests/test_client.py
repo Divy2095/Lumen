@@ -954,6 +954,184 @@ class LumenClientTests(unittest.TestCase):
         self.assertEqual(json_err.exception.code, "transport_error")
         self.assertLess(elapsed_json, 0.45)
 
+    def test_retry_after_honored_within_deadline_and_no_blind_write_retries(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+
+        counts = {"reads": 0, "posts": 0, "uploads": 0, "confirms": 0}
+        mode = {"value": "delta"}
+
+        def dispatch(handler: BaseHTTPRequestHandler) -> None:
+            if handler.command == "POST" and handler.path == "/v1/media":
+                counts["posts"] += 1
+                body = json.dumps({"error": "rate_limited", "message": "Too many requests."}).encode("utf-8")
+                handler.send_response(429)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.send_header("Retry-After", "2")
+                handler.end_headers()
+                handler.wfile.write(body)
+                return
+            if handler.command == "PUT" and handler.path == f"{ASSET_PATH}/upload":
+                counts["uploads"] += 1
+                body = json.dumps({"error": "rate_limited", "message": "Too many requests."}).encode("utf-8")
+                handler.send_response(429)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.send_header("Retry-After", "3")
+                handler.end_headers()
+                handler.wfile.write(body)
+                return
+            if handler.command == "POST" and handler.path == f"{ASSET_PATH}/export/confirm":
+                counts["confirms"] += 1
+                send_json(handler, 503, {"error": "rate_limit_unavailable"})
+                return
+
+            counts["reads"] += 1
+            if mode["value"] == "delta" and counts["reads"] == 1:
+                body = json.dumps({"error": "rate_limited"}).encode("utf-8")
+                handler.send_response(429)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.send_header("Retry-After", "1")
+                handler.end_headers()
+                handler.wfile.write(body)
+                return
+            if mode["value"] == "date" and counts["reads"] == 1:
+                when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=1.1), usegmt=True)
+                body = json.dumps({"error": "rate_limited"}).encode("utf-8")
+                handler.send_response(429)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.send_header("Retry-After", when)
+                handler.end_headers()
+                handler.wfile.write(body)
+                return
+            if mode["value"] == "exceed":
+                body = json.dumps({"error": "rate_limited"}).encode("utf-8")
+                handler.send_response(429)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.send_header("Retry-After", "30")
+                handler.end_headers()
+                handler.wfile.write(body)
+                return
+
+            send_json(
+                handler,
+                200,
+                {
+                    **READY_ASSET,
+                    "output_status": {
+                        "thumbnail": {"state": "ready", "url": f"{ASSET_PATH}/thumbnail"},
+                        "renditions": [],
+                    },
+                },
+            )
+
+        _, client = self._start_fixture(dispatch, timeout=5.0)
+
+        with self.assertRaises(LumenError) as reg_err:
+            client.register_media(
+                {"original_filename": "clip.mp4", "mime_type": "video/mp4", "file_size_bytes": 4}
+            )
+        self.assertEqual(reg_err.exception.code, "http_error")
+        self.assertEqual(reg_err.exception.status, 429)
+        self.assertEqual(reg_err.exception.api_code, "rate_limited")
+        self.assertEqual(reg_err.exception.retry_after, 2.0)
+
+        from lumen_media.types import MediaRegistration
+
+        fake_reg = MediaRegistration(
+            id=ASSET_ID,
+            project_id=PROJECT_ID,
+            status="uploading",
+            original_filename="clip.mp4",
+            mime_type="video/mp4",
+            file_size_bytes=4,
+            uploaded_bytes=0,
+            created_at="2026-01-01T00:00:00Z",
+            upload_token=UPLOAD_TOKEN,
+            upload_url=f"{ASSET_PATH}/upload",
+            upload_expires_at="2026-01-01T01:00:00Z",
+        )
+        with self.assertRaises(LumenError) as up_err:
+            client.upload_media(fake_reg, BinaryUpload(stream=io.BytesIO(b"test"), byte_length=4))
+        self.assertEqual(up_err.exception.code, "http_error")
+        self.assertEqual(up_err.exception.status, 429)
+        self.assertEqual(up_err.exception.api_code, "rate_limited")
+        self.assertEqual(up_err.exception.retry_after, 3.0)
+
+        with self.assertRaises(LumenError) as confirm_err:
+            client.confirm_export_output(ASSET_ID, ASSET_ID, 1)
+        self.assertEqual(confirm_err.exception.code, "outcome_unknown")
+        self.assertEqual(confirm_err.exception.asset_id, ASSET_ID)
+        self.assertEqual((counts["posts"], counts["uploads"], counts["confirms"]), (1, 1, 1))
+
+        counts["reads"] = 0
+        mode["value"] = "delta"
+        start = time.monotonic()
+        res = client.wait_for_output(ASSET_ID, ThumbnailTarget(), timeout=5.0, poll_interval=0.01)
+        self.assertEqual(res.state, "ready")
+        self.assertEqual(counts["reads"], 2)
+        self.assertGreaterEqual(time.monotonic() - start, 0.9)
+
+        counts["reads"] = 0
+        mode["value"] = "date"
+        res_date = client.wait_for_output(ASSET_ID, ThumbnailTarget(), timeout=5.0, poll_interval=0.01)
+        self.assertEqual(res_date.state, "ready")
+        self.assertEqual(counts["reads"], 2)
+
+        counts["reads"] = 0
+        mode["value"] = "exceed"
+        start_exceed = time.monotonic()
+        with self.assertRaises(LumenError) as exceed_err:
+            client.wait_for_output(ASSET_ID, ThumbnailTarget(), timeout=0.12, poll_interval=0.01)
+        self.assertEqual(exceed_err.exception.code, "wait_timeout")
+        self.assertEqual(counts["reads"], 1)
+        self.assertLess(time.monotonic() - start_exceed, 1.0)
+
+    def test_processing_capacity_exceeded_without_retry_after_and_no_upload_retry(self) -> None:
+        from lumen_media.types import MediaRegistration
+
+        counts = {"uploads": 0}
+
+        def dispatch(handler: BaseHTTPRequestHandler) -> None:
+            if handler.command == "PUT" and handler.path == f"{ASSET_PATH}/upload":
+                counts["uploads"] += 1
+                send_json(
+                    handler,
+                    429,
+                    {
+                        "error": "processing_capacity_exceeded",
+                        "message": "Project has reached its active video processing capacity limit",
+                    },
+                )
+                return
+            send_json(handler, 404, {"error": "not_found"})
+
+        _, client = self._start_fixture(dispatch, timeout=5.0)
+        fake_reg = MediaRegistration(
+            id=ASSET_ID,
+            project_id=PROJECT_ID,
+            status="uploading",
+            original_filename="clip.mp4",
+            mime_type="video/mp4",
+            file_size_bytes=4,
+            uploaded_bytes=0,
+            created_at="2026-01-01T00:00:00Z",
+            upload_token=UPLOAD_TOKEN,
+            upload_url=f"{ASSET_PATH}/upload",
+            upload_expires_at="2026-01-01T01:00:00Z",
+        )
+        with self.assertRaises(LumenError) as err:
+            client.upload_media(fake_reg, BinaryUpload(stream=io.BytesIO(b"test"), byte_length=4))
+        self.assertEqual(err.exception.code, "http_error")
+        self.assertEqual(err.exception.status, 429)
+        self.assertEqual(err.exception.api_code, "processing_capacity_exceeded")
+        self.assertIsNone(err.exception.retry_after)
+        self.assertEqual(counts["uploads"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

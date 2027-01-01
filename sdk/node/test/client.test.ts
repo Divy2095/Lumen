@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { LumenClient } from "../dist/index.js";
+import { LumenClient, LumenError } from "../dist/index.js";
 
 const id = "30d39bd9-249c-439b-a1a0-bdae383c34d0";
 const project = "70d39bd9-249c-439b-a1a0-bdae383c34d0";
@@ -285,4 +285,122 @@ test("supports read-only project inspection, per-output confirmation, and expire
     client.downloadThumbnail(id, join(directory.path, "thumb.jpg")),
     { code: "http_error", details: { status: 410, apiCode: "export_expired" } },
   );
+});
+
+test("waits for Retry-After within deadlines and never retries rate-limited writes", async t => {
+  let reads = 0;
+  let posts = 0;
+  let uploads = 0;
+  let confirms = 0;
+  let mode: "delta" | "date" | "exceed" | "503" = "delta";
+  const client = await fixture(t, (req, res) => {
+    if (req.method === "POST" && req.url === "/v1/media") {
+      posts++;
+      res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "2" });
+      res.end(JSON.stringify({ error: "rate_limited", message: "Too many requests." }));
+      return;
+    }
+    if (req.method === "PUT" && req.url === `${path}/upload`) {
+      uploads++;
+      res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "3" });
+      res.end(JSON.stringify({ error: "rate_limited", message: "Too many requests." }));
+      return;
+    }
+    if (req.method === "POST" && req.url === `${path}/export/confirm`) {
+      confirms++;
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "rate_limit_unavailable", message: "Unavailable." }));
+      return;
+    }
+    reads++;
+    if (mode === "delta" && reads === 1) {
+      res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "1" });
+      res.end(JSON.stringify({ error: "rate_limited" }));
+      return;
+    }
+    if (mode === "date" && reads === 1) {
+      res.writeHead(429, { "Content-Type": "application/json", "Retry-After": new Date(Date.now() + 1_200).toUTCString() });
+      res.end(JSON.stringify({ error: "rate_limited" }));
+      return;
+    }
+    if (mode === "exceed") {
+      res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "30" });
+      res.end(JSON.stringify({ error: "rate_limited" }));
+      return;
+    }
+    json(res, 200, {
+      ...ready,
+      output_status: { thumbnail: { state: "ready", url: `${path}/thumbnail` }, renditions: [] },
+    });
+  });
+
+  // Writes never retry on 429 and surface Retry-After; 503 remains outcome_unknown.
+  await assert.rejects(
+    client.registerMedia({ original_filename: "clip.mp4", mime_type: "video/mp4", file_size_bytes: 4 }),
+    { code: "http_error", details: { status: 429, apiCode: "rate_limited", retryAfterMs: 2_000 } },
+  );
+  await assert.rejects(
+    client.uploadMedia(registration, { stream: Readable.from([Buffer.from("test")]), byteLength: 4 }),
+    { code: "http_error", details: { status: 429, apiCode: "rate_limited", retryAfterMs: 3_000 } },
+  );
+  await assert.rejects(
+    client.confirmExportOutput(id, { output_id: id, version: 1 }),
+    { code: "outcome_unknown", details: { assetId: id } },
+  );
+  assert.deepEqual([posts, uploads, confirms], [1, 1, 1]);
+
+  // Delta-seconds Retry-After is honored on polling.
+  reads = 0;
+  mode = "delta";
+  const startDelta = Date.now();
+  const deltaOut = await client.waitForOutput(id, { kind: "thumbnail" }, { pollIntervalMs: 5, timeoutMs: 5_000 });
+  assert.equal(deltaOut.state, "ready");
+  assert.equal(reads, 2);
+  assert.ok(Date.now() - startDelta >= 900);
+
+  // HTTP-date Retry-After is honored on polling.
+  reads = 0;
+  mode = "date";
+  const dateOut = await client.waitForOutput(id, { kind: "thumbnail" }, { pollIntervalMs: 5, timeoutMs: 5_000 });
+  assert.equal(dateOut.state, "ready");
+  assert.equal(reads, 2);
+
+  // Retry-After exceeding remaining deadline still fails promptly at wait timeout.
+  reads = 0;
+  mode = "exceed";
+  const startExceed = Date.now();
+  await assert.rejects(
+    client.waitForOutput(id, { kind: "thumbnail" }, { pollIntervalMs: 5, timeoutMs: 120 }),
+    { code: "wait_timeout", details: { assetId: id } },
+  );
+  assert.equal(reads, 1);
+  assert.ok(Date.now() - startExceed < 1_000);
+});
+
+test("exposes processing_capacity_exceeded without Retry-After and never retries upload writes", async t => {
+  let uploads = 0;
+  const client = await fixture(t, (req, res) => {
+    if (req.method === "PUT" && req.url === `${path}/upload`) {
+      uploads++;
+      json(res, 429, {
+        error: "processing_capacity_exceeded",
+        message: "Project has reached its active video processing capacity limit",
+      });
+      return;
+    }
+    json(res, 404, { error: "not_found" });
+  });
+
+  await assert.rejects(
+    client.uploadMedia(registration, { stream: Readable.from([Buffer.from("test")]), byteLength: 4 }),
+    error => {
+      assert.ok(error instanceof LumenError);
+      assert.equal(error.code, "http_error");
+      assert.equal(error.details.status, 429);
+      assert.equal(error.details.apiCode, "processing_capacity_exceeded");
+      assert.equal(error.details.retryAfterMs, undefined);
+      return true;
+    },
+  );
+  assert.equal(uploads, 1);
 });

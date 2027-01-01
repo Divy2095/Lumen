@@ -107,10 +107,19 @@ async function fixture(
   }[] = [];
   const calls: Array<{ sql: string; values: unknown[] }> = [];
   const db = {
+    connect: async () => ({ query: (sql: string, values?: unknown[]) => db.query(sql, values), release() {} }),
     query: async (sql: string, values: unknown[] = []) => {
       calls.push({ sql, values });
       if (options.dbError)
         throw new Error("private SQL password and database path");
+      if (sql === "BEGIN" || sql.startsWith("SET LOCAL ") || sql === "COMMIT" || sql === "ROLLBACK")
+        return { rows: [], rowCount: 0, command: sql.split(" ")[0] };
+      if (sql.includes("FROM projects WHERE id = $1 FOR UPDATE"))
+        return { rows: [{ id: values[0] }], rowCount: 1 };
+      if (sql.includes("FROM processing_capacity_reservations"))
+        return { rows: [{ active_count: 0 }], rowCount: 1 };
+      if (sql.includes("INSERT INTO processing_capacity_reservations"))
+        return { rows: [], rowCount: 1 };
       if (sql.includes("account_identities"))
         return {
           rows:
@@ -234,25 +243,27 @@ async function fixture(
       if (sql.includes("FROM media_outputs")) return { rows: [] };
       if (sql.includes("jsonb_set")) {
         const row = assets.get(String(values[0]));
-        if (!row || row.upload_token_hash !== values[1]) return { rows: [] };
+        if (!row || row.upload_token_hash !== values[1]) return { rows: [], rowCount: 0 };
         row.upload_token_hash = null;
         row.metadata.consumed_token_hash = String(values[1]);
-        return { rows: [{ ...row, upload_claim_id: values[2] }] };
+        return { rows: [{ ...row, upload_claim_id: values[2] }], rowCount: 1 };
       }
       if (sql.includes("FROM media_assets")) {
         const row = assets.get(String(values[0]));
         if (sql.includes("project_id = $2"))
-          return { rows: row?.project_id === values[1] ? [row] : [] };
+          return { rows: row?.project_id === values[1] ? [row] : [], rowCount: row?.project_id === values[1] ? 1 : 0 };
         return {
           rows: row
             ? [
                 {
                   ...row,
+                  upload_claim_id: row.upload_token_hash ? null : "claimed",
                   token_expired: row.upload_token_expires_at ? row.upload_token_expires_at.getTime() <= Date.now() : null,
                   consumed_token_hash: row.metadata.consumed_token_hash,
                 },
               ]
             : [],
+          rowCount: row ? 1 : 0,
         };
       }
       throw new Error(`Unexpected test SQL: ${sql}`);

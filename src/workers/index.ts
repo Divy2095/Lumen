@@ -1,7 +1,9 @@
 import { createMediaWorker, defaultWorkerLogger } from "./worker.js";
 import { MEDIA_PROCESSING_QUEUE } from "./queue.js";
 import { getRedisConfig } from "../config/redis.js";
+import { getProcessingCapacityConfig } from "../config/processing-capacity.js";
 import { createDatabasePool } from "../database/pool.js";
+import { ProcessingCapacityReconciler } from "../modules/media/processing-capacity.js";
 import { defaultStorageService } from "../shared/storage/local-storage.service.js";
 import {
   createStorageRuntime,
@@ -13,9 +15,11 @@ const SHUTDOWN_TIMEOUT_MS = 10000;
 async function startWorker(): Promise<void> {
   const logger = defaultWorkerLogger;
   let redisConfig: ReturnType<typeof getRedisConfig>;
+  let capacityConfig: ReturnType<typeof getProcessingCapacityConfig>;
   let storageRuntime: ReturnType<typeof createStorageRuntime>;
   try {
     redisConfig = getRedisConfig();
+    capacityConfig = getProcessingCapacityConfig();
     storageRuntime = createStorageRuntime();
     await defaultStorageService.init();
     for (const dest of storageRuntime.destinations.values()) {
@@ -48,14 +52,22 @@ async function startWorker(): Promise<void> {
 
   let db: ReturnType<typeof createDatabasePool> | undefined;
   let worker: ReturnType<typeof createMediaWorker> | undefined;
+  let capacityReconciler: ProcessingCapacityReconciler | undefined;
   try {
     db = createDatabasePool();
     worker = createMediaWorker({
       db,
       ...workerStorageOptions(storageRuntime),
     });
+    capacityReconciler = new ProcessingCapacityReconciler(db, {
+      pollIntervalMs: capacityConfig.reconcileIntervalMs,
+      batchSize: capacityConfig.reconcileBatchSize,
+      logger,
+    });
+    capacityReconciler.start();
   } catch (err) {
     logger.error({ err }, "Failed to start Lumen media processing worker");
+    await capacityReconciler?.stop().catch(() => {});
     await worker?.close().catch(() => {});
     await db?.end().catch(() => {});
     try {
@@ -68,6 +80,7 @@ async function startWorker(): Promise<void> {
 
   const activeDb = db;
   const activeWorker = worker;
+  const activeCapacityReconciler = capacityReconciler;
   let isShuttingDown = false;
 
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
@@ -94,6 +107,12 @@ async function startWorker(): Promise<void> {
     forceShutdownTimer.unref();
 
     let exitCode = 0;
+    try {
+      await activeCapacityReconciler.stop();
+    } catch (err) {
+      exitCode = 1;
+      logger.error({ err }, "Error stopping processing capacity reconciler");
+    }
     try {
       await activeWorker.close();
     } catch (err) {

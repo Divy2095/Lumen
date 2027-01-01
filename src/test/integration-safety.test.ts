@@ -200,6 +200,7 @@ it("statically checks migration order and separates up SQL from destructive down
       "007_upload_expected_checksum.sql",
       "008_storage_destinations.sql",
       "009_process_and_export.sql",
+      "010_processing_capacity.sql",
     ],
   );
   assert.match(plan[0]!.up, /CREATE TABLE media_assets/);

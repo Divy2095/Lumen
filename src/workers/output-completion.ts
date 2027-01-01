@@ -9,6 +9,11 @@ import {
 } from "../shared/storage/output-artifact.js";
 import { computeRemoteIoTimeoutMs, runBoundedRemoteIo } from "./remote-io.js";
 import { settleExportAssetIfTerminal } from "../modules/media/export-settlement.js";
+import {
+  defaultProcessingCapacityMetrics,
+  releaseProcessingCapacityIfTerminal,
+  type ProcessingCapacityMetrics,
+} from "../modules/media/processing-capacity.js";
 
 export interface OutputStorageTarget {
   destinationId: string | null;
@@ -45,6 +50,7 @@ export interface CompletePublishedOutputInput {
   onBeforeCompletionCommit?:
     | ((client: PoolClient) => Promise<void>)
     | undefined;
+  capacityMetrics?: ProcessingCapacityMetrics | undefined;
 }
 
 const OUTPUT_COMPLETION_SPEC = {
@@ -293,12 +299,25 @@ export async function completePublishedOutput(
       );
     }
 
+    const capacityRelease = await releaseProcessingCapacityIfTerminal(
+      client,
+      input.mediaAssetId,
+      input.projectId,
+      { source: "direct" },
+    );
+
     input.assertOwnership?.();
     // A lost COMMIT acknowledgement is not proof of rollback.
     commitAttempted = true;
     await client.query("COMMIT");
     commitConfirmed = true;
     transactionOpen = false;
+    if (capacityRelease.released && capacityRelease.reason) {
+      (input.capacityMetrics ?? defaultProcessingCapacityMetrics).recordRelease(
+        capacityRelease.reason,
+        "direct",
+      );
+    }
   } catch (txErr) {
     if (client && transactionOpen) {
       try {

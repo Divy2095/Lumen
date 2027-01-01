@@ -252,7 +252,10 @@ class LumenClient:
                 )
                 if not is_transient:
                     raise
-                wait = retry_delay
+                if exc.retry_after is not None and exc.status in (429, 503):
+                    wait = max(retry_delay, exc.retry_after)
+                else:
+                    wait = retry_delay
                 retry_delay = min(retry_delay * 2.0, 5.0)
 
             remaining = deadline - time.monotonic()
