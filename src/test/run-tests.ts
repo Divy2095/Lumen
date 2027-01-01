@@ -23,6 +23,7 @@ const integration = new Set([
   "workers/outbox-publisher.test.ts",
   "workers/pipeline.test.ts",
   "workers/pipeline-reliability.integration.test.ts",
+  "workers/stuck-work-recovery.integration.test.ts",
   "workers/worker.test.ts",
 ]);
 const safe = new Set([
@@ -74,6 +75,7 @@ const safe = new Set([
   "workers/remote-io.test.ts",
   "workers/rendition-cleanup.test.ts",
   "workers/repository-readiness.test.ts",
+  "workers/stuck-work-recovery.test.ts",
   "test/integration-safety.test.ts",
   "test/integration-readiness.test.ts",
   "test/test-runner.test.ts",
