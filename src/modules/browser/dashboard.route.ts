@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import { ProvisioningError, type DatabaseTarget } from "../auth/provisioning.service.js";
+import { enforceRateLimit, normalizeClientIp } from "../../plugins/rate-limit.js";
 import { DashboardService } from "./dashboard.service.js";
 
 type ProjectParams = { projectId: string };
@@ -46,10 +47,31 @@ function failure(error: unknown, reply: FastifyReply) {
 
 export const dashboardRoutes: FastifyPluginAsync<{ target: DatabaseTarget }> = async (app, { target }) => {
   const service = new DashboardService(app.db, target);
-  app.addHook("onRequest", async (_request, reply) => {
+  app.addHook("onRequest", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
+    if (request.method === "OPTIONS") {
+      return;
+    }
+    const failClosed = request.method !== "GET" && request.method !== "HEAD";
+    await enforceRateLimit(app, reply, {
+      bucket: "preAuth",
+      subject: `ip:${normalizeClientIp(request.ip)}`,
+      failClosed,
+    });
   });
   app.addHook("preHandler", app.authenticateClerk);
+  app.addHook("preHandler", async (request, reply) => {
+    const subject = request.clerkIdentity?.subject;
+    if (!subject) {
+      return;
+    }
+    const isRead = request.method === "GET" || request.method === "HEAD";
+    await enforceRateLimit(app, reply, {
+      bucket: isRead ? "dashboardRead" : "dashboardWrite",
+      subject: `identity:${subject}`,
+      failClosed: !isRead,
+    });
+  });
   app.setErrorHandler((error, _request, reply) => failure(error, reply));
 
   app.get(projectPath, async (request) => ({

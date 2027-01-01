@@ -182,8 +182,51 @@ for (const caseName of cases) {
       },
       release: (destroy: boolean) => { releases.push(destroy); },
     };
+    let claimDone = false;
+    const claimClient = {
+      query: async (sql: string, parameters: unknown[] = []) => {
+        if (sql === "BEGIN" || sql.startsWith("SET LOCAL ") || sql === "ROLLBACK")
+          return { rowCount: 0, rows: [], command: sql.split(" ")[0] };
+        if (sql === "COMMIT") {
+          if (caseName === "claim-ack") throw new Error("lost claim acknowledgement");
+          return { rowCount: 0, rows: [], command: "COMMIT" };
+        }
+        if (sql.includes("FROM projects WHERE id = $1 FOR UPDATE"))
+          return { rowCount: 1, rows: [{ id: parameters[0] }] };
+        if (sql.includes("FROM processing_capacity_reservations"))
+          return { rowCount: 1, rows: [{ active_count: 0 }] };
+        if (sql.includes("INSERT INTO processing_capacity_reservations"))
+          return { rowCount: 1, rows: [] };
+        if (sql.includes("FROM media_assets") && sql.includes("FOR UPDATE") && !sql.includes("jsonb_set"))
+          return {
+            rowCount: 1,
+            rows: [{
+              ...asset,
+              upload_claim_id: asset.upload_claim_id || null,
+              token_expired: caseName === "expired-token",
+            }],
+          };
+        if (sql.includes("jsonb_set")) {
+          assert.match(sql, /upload_token_expires_at > clock_timestamp\(\)/);
+          assert.match(sql, /storage_key = format\('media\/%s\/%s\/uploads\/%s\/original\.mp4'/);
+          assert.equal(parameters[3], config.maxUploadDurationMs + UPLOAD_FINALIZATION_ALLOWANCE_MS);
+          assert.match(String(parameters[2]), /^[0-9a-f-]{36}$/);
+          asset.consumed_token_hash = asset.upload_token_hash;
+          asset.upload_token_hash = "";
+          asset.upload_claim_id = String(parameters[2]);
+          asset.storage_key = `media/${projectId}/${assetId}/uploads/${asset.upload_claim_id}/original.mp4`;
+          claimDone = true;
+          return { rowCount: 1, rows: [asset] };
+        }
+        throw new Error(`Unexpected claim query: ${sql}`);
+      },
+      release: () => {},
+    };
     const db = {
       connect: async () => {
+        if (!claimDone) {
+          return claimClient;
+        }
         order.push("tx-connect");
         for (const delay of [config.maxUploadDurationMs, config.uploadInactivityTimeoutMs]) {
           const started = timerStarts.mock.calls.filter((call) => call.arguments[1] === delay);
@@ -376,8 +419,31 @@ for (const intentCase of intentCases) {
       },
       release: () => {},
     };
+    let claimCommitted2 = false;
     const db = {
-      connect: async () => client,
+      connect: async () => {
+        if (!claimCommitted2) {
+          return {
+            query: async (sql: string, parameters: unknown[] = []) => {
+              if (sql === "BEGIN" || sql.startsWith("SET LOCAL ") || sql === "ROLLBACK" || sql === "COMMIT") {
+                if (sql === "COMMIT") claimCommitted2 = true;
+                return { rowCount: 0, rows: [], command: sql.split(" ")[0] };
+              }
+              if (sql.includes("FROM projects WHERE id = $1 FOR UPDATE"))
+                return { rowCount: 1, rows: [{ id: parameters[0] }] };
+              if (sql.includes("FROM processing_capacity_reservations"))
+                return { rowCount: 1, rows: [{ active_count: 0 }] };
+              if (sql.includes("INSERT INTO processing_capacity_reservations"))
+                return { rowCount: 1, rows: [] };
+              if (sql.includes("FROM media_assets") && sql.includes("FOR UPDATE") && !sql.includes("jsonb_set"))
+                return { rowCount: 1, rows: [{ ...asset, upload_claim_id: null, token_expired: false }] };
+              return db.query(sql, parameters);
+            },
+            release: () => {},
+          };
+        }
+        return client;
+      },
       query: async (sql: string, parameters: unknown[] = []) => {
         if (sql.includes("jsonb_set")) {
           asset.consumed_token_hash = asset.upload_token_hash;
@@ -500,8 +566,31 @@ for (const publishCase of ambiguousPublishCases) {
       },
       release: () => {},
     };
+    let claimCommitted3 = false;
     const db = {
-      connect: async () => client,
+      connect: async () => {
+        if (!claimCommitted3) {
+          return {
+            query: async (sql: string, parameters: unknown[] = []) => {
+              if (sql === "BEGIN" || sql.startsWith("SET LOCAL ") || sql === "ROLLBACK" || sql === "COMMIT") {
+                if (sql === "COMMIT") claimCommitted3 = true;
+                return { rowCount: 0, rows: [], command: sql.split(" ")[0] };
+              }
+              if (sql.includes("FROM projects WHERE id = $1 FOR UPDATE"))
+                return { rowCount: 1, rows: [{ id: parameters[0] }] };
+              if (sql.includes("FROM processing_capacity_reservations"))
+                return { rowCount: 1, rows: [{ active_count: 0 }] };
+              if (sql.includes("INSERT INTO processing_capacity_reservations"))
+                return { rowCount: 1, rows: [] };
+              if (sql.includes("FROM media_assets") && sql.includes("FOR UPDATE") && !sql.includes("jsonb_set"))
+                return { rowCount: 1, rows: [{ ...asset, upload_claim_id: null, token_expired: false }] };
+              return db.query(sql, parameters);
+            },
+            release: () => {},
+          };
+        }
+        return client;
+      },
       query: async (sql: string, parameters: unknown[] = []) => {
         if (sql.includes("jsonb_set")) {
           asset.consumed_token_hash = asset.upload_token_hash;
@@ -841,8 +930,31 @@ it("aborts before recording intent or publishing if the staged temp file fails v
     });
     return created;
   });
+  let claimCommitted4 = false;
   const db = {
-    connect: async () => { throw new Error("should not start finalization tx"); },
+    connect: async () => {
+      if (!claimCommitted4) {
+        return {
+          query: async (sql: string, parameters: unknown[] = []) => {
+            if (sql === "BEGIN" || sql.startsWith("SET LOCAL ") || sql === "ROLLBACK" || sql === "COMMIT") {
+              if (sql === "COMMIT") claimCommitted4 = true;
+              return { rowCount: 0, rows: [], command: sql.split(" ")[0] };
+            }
+            if (sql.includes("FROM projects WHERE id = $1 FOR UPDATE"))
+              return { rowCount: 1, rows: [{ id: parameters[0] }] };
+            if (sql.includes("FROM processing_capacity_reservations"))
+              return { rowCount: 1, rows: [{ active_count: 0 }] };
+            if (sql.includes("INSERT INTO processing_capacity_reservations"))
+              return { rowCount: 1, rows: [] };
+            if (sql.includes("FROM media_assets") && sql.includes("FOR UPDATE") && !sql.includes("jsonb_set"))
+              return { rowCount: 1, rows: [{ ...asset, upload_claim_id: null, token_expired: false }] };
+            return db.query(sql, parameters);
+          },
+          release: () => {},
+        };
+      }
+      throw new Error("should not start finalization tx");
+    },
     query: async (sql: string, parameters: unknown[] = []) => {
       if (sql.includes("jsonb_set")) {
         asset.consumed_token_hash = asset.upload_token_hash;
@@ -945,8 +1057,29 @@ for (const adapterCase of adapterCases) {
       },
       release: () => {},
     };
+    let claimCommitted5 = false;
     const db = {
       connect: async () => {
+        if (!claimCommitted5) {
+          return {
+            query: async (sql: string, parameters: unknown[] = []) => {
+              if (sql === "BEGIN" || sql.startsWith("SET LOCAL ") || sql === "ROLLBACK" || sql === "COMMIT") {
+                if (sql === "COMMIT") claimCommitted5 = true;
+                return { rowCount: 0, rows: [], command: sql.split(" ")[0] };
+              }
+              if (sql.includes("FROM projects WHERE id = $1 FOR UPDATE"))
+                return { rowCount: 1, rows: [{ id: parameters[0] }] };
+              if (sql.includes("FROM processing_capacity_reservations"))
+                return { rowCount: 1, rows: [{ active_count: 0 }] };
+              if (sql.includes("INSERT INTO processing_capacity_reservations"))
+                return { rowCount: 1, rows: [] };
+              if (sql.includes("FROM media_assets") && sql.includes("FOR UPDATE") && !sql.includes("jsonb_set"))
+                return { rowCount: 1, rows: [{ ...asset, upload_claim_id: null, token_expired: false }] };
+              return db.query(sql, parameters);
+            },
+            release: () => {},
+          };
+        }
         order.push("tx-connect");
         return client;
       },

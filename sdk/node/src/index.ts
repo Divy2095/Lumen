@@ -18,9 +18,24 @@ const assetStates = new Set(["uploading", "ready", "failed", "deleting", "delete
 const processingModes = new Set(["hosted", "export"]);
 const exportStates = new Set(["pending", "available", "expired"]);
 const transient = new Set([408, 429, 500, 502, 503, 504]);
+const MAX_WAIT_MS = 2_147_483_647;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
-type ErrorDetails = { status?: number; apiCode?: string; assetId?: string };
+type ErrorDetails = { status?: number; apiCode?: string; assetId?: string; retryAfterMs?: number };
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed || trimmed.startsWith("-")) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds)) return MAX_WAIT_MS;
+    return Math.min(seconds * 1_000, MAX_WAIT_MS);
+  }
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return undefined;
+  return Math.min(Math.max(0, parsed - Date.now()), MAX_WAIT_MS);
+}
 
 export class LumenError extends Error {
   constructor(public readonly code: string, message: string, public readonly details: ErrorDetails = {}) {
@@ -308,7 +323,10 @@ export class LumenClient {
           retryDelay = Math.min(pollIntervalMs, 5_000);
         } catch (error) {
           if (!(error instanceof LumenError) || (error.code !== "transport_error" && !transient.has(error.details.status ?? 0))) throw error;
-          wait = retryDelay;
+          const retryAfterMs = error.details.status === 429 || error.details.status === 503
+            ? error.details.retryAfterMs
+            : undefined;
+          wait = retryAfterMs !== undefined ? Math.max(retryDelay, retryAfterMs) : retryDelay;
           retryDelay = Math.min(retryDelay * 2, 5_000);
         }
         await delay(wait, undefined, { signal: combined });
@@ -407,6 +425,10 @@ export class LumenClient {
       throw uncertain(write);
     }
     const details: ErrorDetails = { status: response.status };
+    if (response.status === 429 || response.status === 503) {
+      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+      if (retryAfterMs !== undefined) details.retryAfterMs = retryAfterMs;
+    }
     try {
       const { error } = object(await response.json());
       if (typeof error === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(error)) details.apiCode = error;

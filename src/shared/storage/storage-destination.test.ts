@@ -316,6 +316,7 @@ function createInMemoryDatabase(options: {
     if (sql.includes("upload_token_expires_at <= clock_timestamp()")) {
       const row = assets.get(String(values[0]));
       return {
+        rowCount: row ? 1 : 0,
         rows: row
           ? [
               {
@@ -328,6 +329,31 @@ function createInMemoryDatabase(options: {
       };
     }
 
+    if (sql === "BEGIN" || sql.startsWith("SET LOCAL ") || sql === "COMMIT" || sql === "ROLLBACK") {
+      return { rowCount: 0, rows: [], command: sql.split(" ")[0] };
+    }
+
+    if (sql.includes("FROM projects WHERE id = $1 FOR UPDATE")) {
+      return { rowCount: 1, rows: [{ id: values[0] }] };
+    }
+
+    if (sql.includes("FROM processing_capacity_reservations")) {
+      return { rowCount: 1, rows: [{ active_count: 0 }] };
+    }
+
+    if (sql.includes("INSERT INTO processing_capacity_reservations")) {
+      return { rowCount: 1, rows: [] };
+    }
+
+    if (sql.includes("UPDATE processing_capacity_reservations")) {
+      return { rowCount: 0, rows: [] };
+    }
+
+    if (sql.includes("SELECT project_id FROM media_assets WHERE id = $1")) {
+      const row = assets.get(String(values[0]));
+      return { rowCount: row ? 1 : 0, rows: row ? [{ project_id: row.project_id }] : [] };
+    }
+
     if (sql.includes("jsonb_set") && sql.includes("upload_claim_id = $3")) {
       const row = assets.get(String(values[0]));
       if (
@@ -338,7 +364,7 @@ function createInMemoryDatabase(options: {
       ) {
         return { rowCount: 0, rows: [] };
       }
-      if (values.length >= 6 && row.storage_destination_id !== (values[5] ?? null)) {
+      if (values.length >= 7 && row.storage_destination_id !== (values[6] ?? null)) {
         return { rowCount: 0, rows: [] };
       }
       row.upload_token_hash = null;

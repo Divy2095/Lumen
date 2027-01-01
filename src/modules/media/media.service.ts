@@ -2,6 +2,11 @@ import type { Pool, PoolClient } from "pg";
 import { uuidv7 } from "uuidv7";
 import { generateUploadToken, hashSha256 } from "../../shared/crypto.js";
 import { getStorageConfig, UPLOAD_FINALIZATION_ALLOWANCE_MS } from "../../config/storage.js";
+import { getProcessingCapacityConfig } from "../../config/processing-capacity.js";
+import {
+  defaultProcessingCapacityMetrics,
+  type ProcessingCapacityMetrics,
+} from "./processing-capacity.js";
 import { describeAssetOutputs, type OutputIdentityMeta, type OutputJob } from "./output-status.js";
 import {
   buildExportLifecyclePublic,
@@ -22,6 +27,7 @@ import {
   type TranscodingRenditionInfo,
   type RenditionDeliveryResult,
   InvalidStateTransitionError,
+  UploadClaimOutcomeUnknownError,
   UploadNotCommittedError,
 } from "./media.types.js";
 import {
@@ -46,11 +52,26 @@ import {
   type StorageRuntime,
 } from "../../shared/storage/storage-runtime.js";
 
+export interface MediaServiceProcessingCapacityOptions {
+  maxActiveVideosPerProject?: number | undefined;
+  metrics?: ProcessingCapacityMetrics | undefined;
+}
+
 export class MediaService {
   constructor(
     private db: Pool,
     private storageRuntime?: Pick<StorageRuntime, "resolveDestinationId">,
+    private processingCapacity?: MediaServiceProcessingCapacityOptions,
   ) {}
+
+  private getMaxActiveVideosPerProject(): number {
+    return this.processingCapacity?.maxActiveVideosPerProject ??
+      getProcessingCapacityConfig().maxActiveVideosPerProject;
+  }
+
+  private getCapacityMetrics(): ProcessingCapacityMetrics {
+    return this.processingCapacity?.metrics ?? defaultProcessingCapacityMetrics;
+  }
 
   private resolveInitialDestinationId(
     projectDefaultDestinationId: string | null,
@@ -288,9 +309,12 @@ export class MediaService {
   }
 
   /**
-   * Atomically claims an upload token.
-   * Invalidates upload_token_hash and records consumed_token_hash in metadata.
-   * Returns false with specific reason if the token is invalid, expired, or already consumed.
+   * Atomically locks the project row, verifies active processing capacity, claims
+   * an upload token, and inserts one durable reservation in a single short transaction.
+   *
+   * Lock order: projects FOR UPDATE -> media_assets FOR UPDATE -> processing_capacity_reservations.
+   * On capacity rejection the transaction rolls back and preserves the upload token untouched.
+   * Never holds locks around storage I/O or FFmpeg.
    */
   async claimUploadToken(
     assetId: string,
@@ -299,9 +323,11 @@ export class MediaService {
     publicationTimeoutMs = 0,
     expectedStorageDestinationId?: string | null,
     pinStorageDestinationId?: string,
+    expectedProjectId?: string,
   ): Promise<ClaimUploadResult<UploadAsset & { claimId: string }>> {
     const tokenHash = hashSha256(rawUploadToken);
     const claimId = uuidv7();
+    const maxActiveVideosPerProject = this.getMaxActiveVideosPerProject();
     const checkDestination = expectedStorageDestinationId !== undefined;
     const targetPinDestinationId =
       pinStorageDestinationId ??
@@ -315,60 +341,199 @@ export class MediaService {
       throw new UnconfiguredStorageDestinationError(targetPinDestinationId);
     }
 
-    const query = `
-      WITH locked AS MATERIALIZED (
-        SELECT id AS locked_id FROM media_assets
-        WHERE id = $1 AND status = 'uploading'
-          AND upload_token_hash = $2 AND upload_claim_id IS NULL${
-            checkDestination
-              ? "\n          AND storage_destination_id IS NOT DISTINCT FROM $6::varchar"
-              : ""
-          }
-        FOR UPDATE
-      )
-      UPDATE media_assets
-      SET
-        upload_token_hash = NULL,
-        upload_token_expires_at = NULL,
-        upload_claim_id = $3,
-        upload_claim_deadline_at = clock_timestamp() + ($4 * interval '1 millisecond'),
-        storage_key = format('media/%s/%s/uploads/%s/original.mp4', project_id, id, $3::uuid),
-        storage_destination_id = COALESCE(storage_destination_id, $5::varchar),
-        metadata = jsonb_set(
-          COALESCE(metadata, '{}'::jsonb),
-          '{consumed_token_hash}',
-          to_jsonb($2::text)
-        ),
-        updated_at = NOW()
-      FROM locked
-      WHERE id = locked_id
-        AND (upload_token_expires_at IS NULL OR upload_token_expires_at > clock_timestamp())
-      RETURNING id, project_id, file_size_bytes, storage_key, storage_destination_id, upload_claim_id;
-    `;
-
-    const params: unknown[] = [
-      assetId,
-      tokenHash,
-      claimId,
-      transferDurationMs + publicationTimeoutMs + UPLOAD_FINALIZATION_ALLOWANCE_MS,
-      targetPinDestinationId,
-    ];
-    if (checkDestination) {
-      params.push(expectedStorageDestinationId);
+    let projectId = expectedProjectId;
+    if (!projectId) {
+      const lookup = await this.db.query<{ project_id: string }>(
+        `SELECT project_id FROM media_assets WHERE id = $1;`,
+        [assetId],
+      );
+      projectId = lookup.rows[0]?.project_id;
+      if (!projectId) {
+        return { claimed: false, reason: "invalid_token" };
+      }
     }
 
-    const result = await this.db.query<{
-      id: string;
-      project_id: string;
-      file_size_bytes: string;
-      storage_key: string;
-      storage_destination_id?: string | null;
-      upload_claim_id: string;
-    }>(query, params);
+    const totalClaimDurationMs =
+      transferDurationMs + publicationTimeoutMs + UPLOAD_FINALIZATION_ALLOWANCE_MS;
 
-    const row = result.rows[0];
-    if (row) {
-      if (row.upload_claim_id !== claimId) throw new Error("Upload claim acknowledgement mismatch");
+    let client: PoolClient | undefined;
+    let transactionOpen = false;
+    let commitAttempted = false;
+    let committed = false;
+    try {
+      client = await this.db.connect();
+      transactionOpen = true;
+      await client.query("BEGIN");
+      await client.query("SET LOCAL statement_timeout = '5s'");
+      await client.query("SET LOCAL idle_in_transaction_session_timeout = '10s'");
+      await client.query("SET LOCAL lock_timeout = '2s'");
+
+      // 1. Lock the project row first to serialize concurrent claims for this project.
+      const projectLock = await client.query<{ id: string }>(
+        `SELECT id FROM projects WHERE id = $1 FOR UPDATE;`,
+        [projectId],
+      );
+      if (projectLock.rowCount !== 1) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return { claimed: false, reason: "invalid_token" };
+      }
+
+      // 2. Lock the media asset row second (global lock order: projects -> media_assets).
+      const assetLock = await client.query<{
+        id: string;
+        project_id: string;
+        storage_destination_id?: string | null;
+        status: string;
+        upload_token_hash: string | null;
+        token_expired: boolean | null;
+        upload_claim_id: string | null;
+        consumed_token_hash: string | null;
+      }>(
+        `SELECT
+           id,
+           project_id,
+           storage_destination_id,
+           status,
+           upload_token_hash,
+           upload_token_expires_at <= clock_timestamp() AS token_expired,
+           upload_claim_id,
+           metadata->>'consumed_token_hash' AS consumed_token_hash
+         FROM media_assets
+         WHERE id = $1
+         FOR UPDATE;`,
+        [assetId],
+      );
+
+      const lockedAsset = assetLock.rows[0];
+      if (!lockedAsset || lockedAsset.project_id !== projectId) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return { claimed: false, reason: "invalid_token" };
+      }
+
+      // Validate token state before checking project capacity so callers with invalid,
+      // expired, or consumed tokens never observe project capacity fullness.
+      if (lockedAsset.consumed_token_hash === tokenHash) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return {
+          claimed: false,
+          reason:
+            lockedAsset.status === "ready"
+              ? "already_uploaded"
+              : "in_progress_or_consumed",
+        };
+      }
+      if (lockedAsset.upload_token_hash !== tokenHash) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return { claimed: false, reason: "invalid_token" };
+      }
+      if (lockedAsset.token_expired) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return { claimed: false, reason: "expired" };
+      }
+      if (
+        lockedAsset.status !== "uploading" ||
+        lockedAsset.upload_claim_id !== null
+      ) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return { claimed: false, reason: "in_progress_or_consumed" };
+      }
+      if (
+        checkDestination &&
+        (lockedAsset.storage_destination_id ?? null) !==
+          expectedStorageDestinationId
+      ) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return { claimed: false, reason: "in_progress_or_consumed" };
+      }
+
+      // 3. Check outstanding durable reservations for the locked project.
+      // Existing above-limit reservations remain untouched and drain naturally.
+      const capacityRes = await client.query<{ active_count: number | string }>(
+        `SELECT COUNT(*)::int AS active_count
+         FROM processing_capacity_reservations
+         WHERE project_id = $1 AND released_at IS NULL;`,
+        [projectId],
+      );
+      const activeCount = Number(capacityRes.rows[0]?.active_count ?? 0);
+      if (activeCount >= maxActiveVideosPerProject) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        this.getCapacityMetrics().recordRejection();
+        return {
+          claimed: false,
+          reason: "processing_capacity_exceeded",
+          activeCount,
+          limit: maxActiveVideosPerProject,
+        };
+      }
+
+      // 4. Atomically consume token and record claim, re-checking DB clock after lock wait.
+      const claimParams: unknown[] = [
+        assetId,
+        tokenHash,
+        claimId,
+        totalClaimDurationMs,
+        targetPinDestinationId,
+        projectId,
+      ];
+      if (checkDestination) {
+        claimParams.push(expectedStorageDestinationId);
+      }
+
+      const claimQuery = `
+        UPDATE media_assets
+        SET
+          upload_token_hash = NULL,
+          upload_token_expires_at = NULL,
+          upload_claim_id = $3,
+          upload_claim_deadline_at = clock_timestamp() + ($4 * interval '1 millisecond'),
+          storage_key = format('media/%s/%s/uploads/%s/original.mp4', project_id, id, $3::uuid),
+          storage_destination_id = COALESCE(storage_destination_id, $5::varchar),
+          metadata = jsonb_set(
+            COALESCE(metadata, '{}'::jsonb),
+            '{consumed_token_hash}',
+            to_jsonb($2::text)
+          ),
+          updated_at = NOW()
+        WHERE id = $1
+          AND project_id = $6
+          AND status = 'uploading'
+          AND upload_token_hash = $2
+          AND upload_claim_id IS NULL${
+            checkDestination
+              ? "\n          AND storage_destination_id IS NOT DISTINCT FROM $7::varchar"
+              : ""
+          }
+          AND (upload_token_expires_at IS NULL OR upload_token_expires_at > clock_timestamp())
+        RETURNING id, project_id, file_size_bytes, storage_key, storage_destination_id, upload_claim_id;
+      `;
+
+      const result = await client.query<{
+        id: string;
+        project_id: string;
+        file_size_bytes: string;
+        storage_key: string;
+        storage_destination_id?: string | null;
+        upload_claim_id: string;
+      }>(claimQuery, claimParams);
+
+      const row = result.rows[0];
+      if (!row) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return this.inspectClaimFailure(assetId, tokenHash);
+      }
+
+      if (row.upload_claim_id !== claimId) {
+        throw new Error("Upload claim acknowledgement mismatch");
+      }
       const storageDestinationId = row.storage_destination_id ?? null;
       if (
         (targetPinDestinationId !== null &&
@@ -379,6 +544,28 @@ export class MediaService {
       ) {
         throw new Error("Upload destination acknowledgement mismatch");
       }
+
+      // 5. Acquire one durable processing capacity reservation in the same transaction.
+      await client.query(
+        `INSERT INTO processing_capacity_reservations (
+           media_asset_id,
+           project_id,
+           owner_claim_id,
+           acquired_at,
+           updated_at
+         )
+         VALUES ($1, $2, $3::uuid, clock_timestamp(), clock_timestamp());`,
+        [row.id, row.project_id, claimId],
+      );
+
+      commitAttempted = true;
+      const commitResult = await client.query("COMMIT");
+      if (commitResult.command && commitResult.command !== "COMMIT") {
+        throw new Error("Upload claim transaction did not confirm COMMIT");
+      }
+      committed = true;
+      transactionOpen = false;
+
       return {
         claimed: true,
         asset: {
@@ -390,10 +577,25 @@ export class MediaService {
           claimId,
         },
       };
+    } catch (err) {
+      if (client && transactionOpen && !commitAttempted) {
+        try {
+          await client.query("ROLLBACK");
+          transactionOpen = false;
+        } catch {
+          // Discard clients whose transaction state could not be settled.
+        }
+      }
+      if (commitAttempted && !committed) {
+        throw new UploadClaimOutcomeUnknownError(
+          "Upload claim COMMIT outcome is unknown; do not retry blindly",
+          { cause: err },
+        );
+      }
+      throw err;
+    } finally {
+      client?.release(transactionOpen);
     }
-
-    // Determine why claim failed
-    return this.inspectClaimFailure(assetId, tokenHash);
   }
 
   private async inspectClaimFailure(
@@ -942,7 +1144,8 @@ export class MediaService {
   }
 
   /**
-   * Transitions an asset from 'uploading' to 'failed' on unrecoverable stream error.
+   * Transitions an asset from 'uploading' to 'failed' on unrecoverable stream error
+   * and atomically releases its processing capacity reservation in the same statement.
    */
   async markUploadFailed(assetId: string, claimId: string | null = null): Promise<boolean> {
     const query = `
@@ -951,16 +1154,38 @@ export class MediaService {
         WHERE id = $1 AND status = 'uploading'
           AND upload_claim_id IS NOT DISTINCT FROM $2::uuid
         FOR UPDATE
+      ),
+      updated AS (
+        UPDATE media_assets
+        SET status = 'failed',
+            upload_token_hash = NULL,
+            upload_token_expires_at = NULL,
+            updated_at = NOW()
+        FROM locked
+        WHERE id = locked_id AND ($2::uuid IS NULL OR upload_claim_deadline_at > clock_timestamp())
+        RETURNING media_assets.id, media_assets.project_id
+      ),
+      released AS (
+        UPDATE processing_capacity_reservations r
+        SET released_at = GREATEST(r.acquired_at, clock_timestamp()),
+            release_reason = 'upload_failed',
+            updated_at = clock_timestamp()
+        FROM updated u
+        WHERE r.media_asset_id = u.id
+          AND r.project_id = u.project_id
+          AND r.released_at IS NULL
+        RETURNING r.media_asset_id
       )
-      UPDATE media_assets
-      SET status = 'failed',
-          upload_token_hash = NULL,
-          upload_token_expires_at = NULL,
-          updated_at = NOW()
-      FROM locked
-      WHERE id = locked_id AND ($2::uuid IS NULL OR upload_claim_deadline_at > clock_timestamp());
+      SELECT u.id, (SELECT COUNT(*)::int FROM released) AS released_count
+      FROM updated u;
     `;
-    const result = await this.db.query(query, [assetId, claimId]);
+    const result = await this.db.query<{ id: string; released_count?: number }>(
+      query,
+      [assetId, claimId],
+    );
+    if (result.rowCount === 1 && Number(result.rows[0]?.released_count ?? 0) > 0) {
+      this.getCapacityMetrics().recordRelease("upload_failed", "direct");
+    }
     return result.rowCount === 1;
   }
 

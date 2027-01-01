@@ -18,6 +18,11 @@ import {
   BrowserContextService,
   requireBrowserProject,
 } from "./browser-context.service.js";
+import {
+  enforceRateLimit,
+  normalizeClientIp,
+  projectRateLimit,
+} from "../../plugins/rate-limit.js";
 import { BrowserMediaService } from "./browser-media.service.js";
 import {
   browserAssetParams,
@@ -41,14 +46,31 @@ export const browserMediaRoutes: FastifyPluginAsync<{
     requireBrowserProject(context),
   ];
 
-  fastify.addHook("onRequest", async (_request, reply) => {
+  fastify.addHook("onRequest", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
+    if (request.method === "OPTIONS") {
+      return;
+    }
+    const failClosed = request.method !== "GET" && request.method !== "HEAD";
+    await enforceRateLimit(fastify, reply, {
+      bucket: "preAuth",
+      subject: `ip:${normalizeClientIp(request.ip)}`,
+      failClosed,
+    });
   });
 
   fastify.post(
     "/v1/browser/media",
     {
-      preHandler,
+      preHandler: [
+        ...preHandler,
+        projectRateLimit(
+          fastify,
+          "mediaRegister",
+          true,
+          (req) => req.browserProject?.id,
+        ),
+      ],
       // Reject authority fields before Fastify removes additional body properties.
       preValidation: async (request, reply) => {
         for (const source of [request.body, request.query]) {
@@ -101,7 +123,15 @@ export const browserMediaRoutes: FastifyPluginAsync<{
   fastify.get(
     "/v1/browser/media/:id",
     {
-      preHandler,
+      preHandler: [
+        ...preHandler,
+        projectRateLimit(
+          fastify,
+          "mediaStatus",
+          false,
+          (req) => req.browserProject?.id,
+        ),
+      ],
       schema: {
         params: browserAssetParams,
         response: { 200: browserStatusResponse, ...browserErrorResponses },
@@ -127,7 +157,15 @@ export const browserMediaRoutes: FastifyPluginAsync<{
   fastify.get(
     "/v1/browser/media/:id/thumbnail",
     {
-      preHandler,
+      preHandler: [
+        ...preHandler,
+        projectRateLimit(
+          fastify,
+          "mediaDelivery",
+          false,
+          (req) => req.browserProject?.id,
+        ),
+      ],
       schema: {
         params: browserAssetParams,
         response: {
@@ -181,7 +219,15 @@ export const browserMediaRoutes: FastifyPluginAsync<{
   fastify.get(
     "/v1/browser/media/:id/renditions/:profile",
     {
-      preHandler,
+      preHandler: [
+        ...preHandler,
+        projectRateLimit(
+          fastify,
+          "mediaDelivery",
+          false,
+          (req) => req.browserProject?.id,
+        ),
+      ],
       schema: {
         params: browserRenditionParams,
         response: {

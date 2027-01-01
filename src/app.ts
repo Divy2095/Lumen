@@ -13,7 +13,14 @@ import { browserProjectRoutes } from "./modules/browser/browser-project.route.js
 import { browserMediaRoutes } from "./modules/browser/browser-media.route.js";
 import { dashboardRoutes } from "./modules/browser/dashboard.route.js";
 import { getCorsConfig } from "./config/cors.js";
+import { applyLogRedaction, getRateLimitConfig } from "./config/rate-limit.js";
+import rateLimitPlugin, { type RateLimiter } from "./plugins/rate-limit.js";
+import { getPipelineReliabilityConfig } from "./config/pipeline-reliability.js";
 import { healthRoutes } from "./modules/health/health.route.js";
+import {
+  createRedisReadinessChecker,
+  type RedisReadinessChecker,
+} from "./modules/health/redis-readiness.js";
 import { mediaRoutes } from "./modules/media/media.route.js";
 import {
   browserMediaRouteStorageOptions,
@@ -28,21 +35,44 @@ export interface BuildAppOptions extends FastifyServerOptions {
   clerkService?: ClerkService | null;
   /** Optional caller-owned storage runtime override for deterministic tests; defaults to environment selection. */
   storageRuntime?: StorageRuntime;
+  /** Optional caller-owned rate limiter override for deterministic tests. */
+  rateLimiter?: RateLimiter;
+  /** Optional caller-owned Redis readiness checker override for deterministic tests. */
+  readinessRedis?: RedisReadinessChecker;
 }
 
 export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
-  const { skipDatabase, clerkService, storageRuntime: providedStorageRuntime, ...fastifyOpts } = opts;
-  const app = Fastify(fastifyOpts);
+  const {
+    skipDatabase,
+    clerkService,
+    storageRuntime: providedStorageRuntime,
+    rateLimiter,
+    readinessRedis: providedReadinessRedis,
+    ...fastifyOpts
+  } = opts;
+  const rateLimitConfig = getRateLimitConfig();
+  const logger = applyLogRedaction(fastifyOpts.logger);
+  const app = Fastify({
+    ...fastifyOpts,
+    trustProxy: fastifyOpts.trustProxy ?? rateLimitConfig.trustProxy,
+    ...(logger !== undefined ? { logger } : {}),
+  });
 
   const corsConfig = getCorsConfig();
   app.register(cors, {
     origin: [...corsConfig.allowedOrigins],
     methods: ["GET", "POST", "PUT", "PATCH"],
     allowedHeaders: ["Authorization", "Content-Type", "Range"],
-    exposedHeaders: ["Accept-Ranges", "Content-Range"],
+    exposedHeaders: ["Accept-Ranges", "Content-Range", "Retry-After"],
     credentials: false,
     maxAge: 600,
   });
+
+  if (rateLimiter !== undefined) {
+    app.register(rateLimitPlugin, { limiter: rateLimiter });
+  } else if (!skipDatabase) {
+    app.register(rateLimitPlugin, { config: rateLimitConfig });
+  }
 
   app.register(
     clerkAuthPlugin,
@@ -125,7 +155,26 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
     }
   }
 
-  app.register(healthRoutes);
+  let readinessRedis = providedReadinessRedis;
+  let readinessTimeoutMs: number | undefined;
+  if (!skipDatabase && readinessRedis === undefined) {
+    const reliabilityConfig = getPipelineReliabilityConfig();
+    readinessTimeoutMs = reliabilityConfig.readinessCheckTimeoutMs;
+    readinessRedis = createRedisReadinessChecker({
+      timeoutMs: readinessTimeoutMs,
+    });
+    const ownedReadinessRedis = readinessRedis;
+    app.addHook("onClose", async () => {
+      await ownedReadinessRedis.close?.();
+    });
+  }
+
+  app.register(healthRoutes, {
+    redisChecker: readinessRedis,
+    ...(readinessTimeoutMs !== undefined
+      ? { timeoutMs: readinessTimeoutMs }
+      : {}),
+  });
 
   return app;
 }

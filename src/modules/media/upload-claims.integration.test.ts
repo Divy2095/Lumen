@@ -122,7 +122,7 @@ it("005 schema-level upgrade retains legacy assets and their stored original", a
     assert.ok(after008.rows.every(({ row }) => row.storage_destination_id === null));
     const service = new MediaService(client as unknown as TestPool);
     const pending = legacy.rows.find(row => row.original_filename === "pending.mp4");
-    assert.equal((await service.claimUploadToken(pending.id, token)).claimed, true);
+    assert.equal((await service.findAssetForUploadPreflight(pending.id, token)).claimed, true);
     assert.deepEqual(await readdir(dir), ["original.mp4"]);
   } finally {
     await client.query("ROLLBACK").finally(() => client.release());
@@ -173,6 +173,7 @@ async function fixture(t: TestContext) {
       for (const app of apps) await app.close();
       await observer.query("DELETE FROM outbox_events WHERE payload->>'mediaAssetId' = ANY($1::text[])", [assets]);
       await observer.query("DELETE FROM processing_jobs WHERE media_asset_id = ANY($1::uuid[])", [assets]);
+      await observer.query("DELETE FROM processing_capacity_reservations WHERE media_asset_id = ANY($1::uuid[])", [assets]);
       await observer.query("DELETE FROM media_assets WHERE id = ANY($1::uuid[])", [assets]);
       if (ids) {
         await observer.query("DELETE FROM projects WHERE id=$1", [ids.projectId]);
@@ -325,17 +326,26 @@ it("two HTTP uploads contend on one token and only the winner opens a writer", {
   const firstPid = await pid(first), secondPid = await pid(second);
   const winner = Promise.withResolvers<string>();
   const resume = Promise.withResolvers<void>();
+  let firstClaimCommitPending = false;
   const pause: Fault = async (query, sql, values) => {
     const result = await query(sql, values);
     if (sql.includes("RETURNING id, project_id, file_size_bytes, storage_key, storage_destination_id, upload_claim_id") &&
         values?.[0] === asset.id && result.rowCount === 1) {
-      winner.resolve(result.rows[0].upload_claim_id);
-      await resume.promise;
+      firstClaimCommitPending = true;
+    }
+    if (sql === "COMMIT" && firstClaimCommitPending) {
+      firstClaimCommitPending = false;
+      // Wait for the winner AFTER COMMIT so the loser wakes up immediately and receives 409.
+      const claimId = (await f.snapshot(asset.id)).upload_claim_id as string | null;
+      if (claimId) {
+        winner.resolve(claimId);
+        await resume.promise;
+      }
     }
     return result;
   };
-  const a = await f.app(adapt(first, pause));
-  const b = await f.app(adapt(second, pause));
+  const a = await f.app(adapt(first, undefined, pause));
+  const b = await f.app(adapt(second, undefined, pause));
   const writers = t.mock.method(defaultStorageService, "createTempWriteStream");
   const blocker = await f.pool().connect();
   const pending: ReturnType<typeof upload>[] = [];
@@ -435,11 +445,18 @@ it("committed claim with simulated lost acknowledgement opens no writer", async 
   const f = await fixture(t);
   const asset = await f.register();
   const writers = t.mock.method(defaultStorageService, "createTempWriteStream");
-  const app = await f.app(adapt(f.pool(), async (query, sql, values) => {
-    const result = await query(sql, values);
+  let claimCommitted = false;
+  const app = await f.app(adapt(f.pool(), undefined, async (query, sql, values) => {
     if (sql.includes("RETURNING id, project_id, file_size_bytes, storage_key, storage_destination_id, upload_claim_id") &&
-        values?.[0] === asset.id && result.rowCount === 1) {
-      assert.equal((await f.snapshot(asset.id)).upload_claim_id, result.rows[0].upload_claim_id);
+        values?.[0] === asset.id) {
+      const result = await query(sql, values);
+      if (result.rowCount === 1) claimCommitted = true;
+      return result;
+    }
+    const result = await query(sql, values);
+    if (claimCommitted && sql === "COMMIT") {
+      claimCommitted = false;
+      assert.ok((await f.snapshot(asset.id)).upload_claim_id);
       throw new Error("simulated lost claim reply after PostgreSQL commit");
     }
     return result;

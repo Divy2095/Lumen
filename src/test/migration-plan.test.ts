@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readTestMigrationPlan } from "./migration-plan.js";
 
-it("returns only the reviewed 001 through 009 up sections", async () => {
+it("returns only the reviewed 001 through 011 up sections", async () => {
   const plan = await readTestMigrationPlan();
   assert.deepEqual(
     plan.map((entry) => entry.name),
@@ -19,6 +19,8 @@ it("returns only the reviewed 001 through 009 up sections", async () => {
       "007_upload_expected_checksum.sql",
       "008_storage_destinations.sql",
       "009_process_and_export.sql",
+      "010_processing_capacity.sql",
+      "011_pipeline_reliability.sql",
     ],
   );
   assert.match(
@@ -45,19 +47,21 @@ it("fails closed for missing, extra, or unsafe migration files", async () => {
       "007_upload_expected_checksum.sql",
       "008_storage_destinations.sql",
       "009_process_and_export.sql",
+      "010_processing_capacity.sql",
+      "011_pipeline_reliability.sql",
     ];
     for (const name of names)
       await writeFile(
         join(directory, name),
         "-- Up Migration\nSELECT 1;\n-- Down Migration\nSELECT 1;\n",
       );
-    assert.equal((await readTestMigrationPlan(directory)).length, 9);
+    assert.equal((await readTestMigrationPlan(directory)).length, 11);
     await writeFile(
-      join(directory, "010_unreviewed.sql"),
+      join(directory, "012_unreviewed.sql"),
       "-- Up Migration\nSELECT 1;\n-- Down Migration\n",
     );
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
-    await rm(join(directory, "010_unreviewed.sql"));
+    await rm(join(directory, "012_unreviewed.sql"));
     await rm(join(directory, names[2]!));
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
     for (const unsafe of [
@@ -154,5 +158,45 @@ it("009 adds hosted-default project mode and immutable export lifecycle without 
   assert.match(
     await readFile("migrations/009_process_and_export.sql", "utf8"),
     /Migration 009 is forward-only/,
+  );
+});
+
+it("010 creates forward-only durable processing capacity reservations and backfills active assets", async () => {
+  const up = (await readTestMigrationPlan())[9]!.up;
+  assert.match(up, /CREATE TABLE processing_capacity_reservations/);
+  assert.match(up, /media_asset_id UUID PRIMARY KEY/);
+  assert.match(up, /owner_claim_id UUID NULL/);
+  assert.match(up, /acquired_at TIMESTAMPTZ NOT NULL/);
+  assert.match(up, /released_at TIMESTAMPTZ NULL/);
+  assert.match(up, /fk_processing_capacity_project_asset/);
+  assert.match(up, /chk_processing_capacity_timestamps/);
+  assert.match(up, /chk_processing_capacity_release_state/);
+  assert.match(up, /trg_processing_capacity_reservations_guard/);
+  assert.match(up, /INSERT INTO processing_capacity_reservations/);
+  assert.match(up, /a\.status = 'uploading'\s+AND a\.upload_claim_id IS NOT NULL/);
+  assert.match(up, /ON CONFLICT \(media_asset_id\) DO NOTHING/);
+  assert.doesNotMatch(up, /^\s*(DELETE|DROP|TRUNCATE|UPDATE)\b/im);
+  assert.match(
+    await readFile("migrations/010_processing_capacity.sql", "utf8"),
+    /Migration 010 is forward-only/,
+  );
+});
+
+it("011 creates forward-only durable pipeline component heartbeats and diagnostic indexes", async () => {
+  const up = (await readTestMigrationPlan())[10]!.up;
+  assert.match(up, /CREATE TABLE pipeline_component_heartbeats/);
+  assert.match(up, /PRIMARY KEY \(component, instance_id\)/);
+  assert.match(up, /chk_pipeline_heartbeat_component/);
+  assert.match(up, /chk_pipeline_heartbeat_instance_id/);
+  assert.match(up, /chk_pipeline_heartbeat_status/);
+  assert.match(up, /chk_pipeline_heartbeat_timestamps/);
+  assert.match(up, /idx_pipeline_heartbeats_component_status/);
+  assert.match(up, /idx_pipeline_heartbeats_prune/);
+  assert.match(up, /idx_outbox_events_published_at/);
+  assert.match(up, /idx_processing_jobs_completed_at/);
+  assert.doesNotMatch(up, /^\s*(UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/im);
+  assert.match(
+    await readFile("migrations/011_pipeline_reliability.sql", "utf8"),
+    /Migration 011 is forward-only/,
   );
 });

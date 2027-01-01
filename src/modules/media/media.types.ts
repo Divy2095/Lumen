@@ -104,11 +104,17 @@ export interface UploadAsset {
 
 export type ClaimUploadResult<T extends UploadAsset = UploadAsset> =
   | { claimed: true; asset: T }
-  | { claimed: false; reason:
-    | "invalid_token"
-    | "expired"
-    | "already_uploaded"
-    | "in_progress_or_consumed" };
+  | {
+      claimed: false;
+      reason:
+        | "invalid_token"
+        | "expired"
+        | "already_uploaded"
+        | "in_progress_or_consumed"
+        | "processing_capacity_exceeded";
+      activeCount?: number | undefined;
+      limit?: number | undefined;
+    };
 
 export type ThumbnailDeliveryResult =
   | {
@@ -167,3 +173,11 @@ export class InvalidStateTransitionError extends Error {
 
 /** The upload finalizer failed before sending COMMIT. */
 export class UploadNotCommittedError extends Error {}
+
+/** The upload claim COMMIT outcome is uncertain; never retry blindly or open a writer. */
+export class UploadClaimOutcomeUnknownError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "UploadClaimOutcomeUnknownError";
+  }
+}
