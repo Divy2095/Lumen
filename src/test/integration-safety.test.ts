@@ -201,6 +201,7 @@ it("statically checks migration order and separates up SQL from destructive down
       "008_storage_destinations.sql",
       "009_process_and_export.sql",
       "010_processing_capacity.sql",
+      "011_pipeline_reliability.sql",
     ],
   );
   assert.match(plan[0]!.up, /CREATE TABLE media_assets/);

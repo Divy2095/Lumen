@@ -446,6 +446,7 @@ describe("HTTP rate limiting enforcement", () => {
       const appReady = buildApp({
         skipDatabase: true,
         rateLimiter: createRateLimiter(testConfig({ preAuth: 1 }), store),
+        readinessRedis: { check: async () => true },
       });
       appReady.decorate("db", {
         query: async () => ({ rows: [{ ok: 1 }] }),

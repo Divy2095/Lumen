@@ -22,6 +22,7 @@ const integration = new Set([
   "modules/media/transcoding-scheduling.test.ts",
   "workers/outbox-publisher.test.ts",
   "workers/pipeline.test.ts",
+  "workers/pipeline-reliability.integration.test.ts",
   "workers/worker.test.ts",
 ]);
 const safe = new Set([
@@ -36,6 +37,7 @@ const safe = new Set([
   "modules/media/rendition-http.test.ts",
   "config/redis.test.ts",
   "config/cors.test.ts",
+  "config/pipeline-reliability.test.ts",
   "modules/health/health.test.ts",
   "plugins/rate-limit.test.ts",
   "modules/webhooks/webhook-contract.test.ts",
@@ -66,6 +68,8 @@ const safe = new Set([
   "shared/storage/temp-inventory.test.ts",
   "workers/job-lease.test.ts",
   "workers/outbox-publisher-recovery.test.ts",
+  "workers/pipeline-heartbeat.test.ts",
+  "workers/pipeline-status.test.ts",
   "workers/processor-retry.test.ts",
   "workers/remote-io.test.ts",
   "workers/rendition-cleanup.test.ts",

@@ -1,9 +1,13 @@
+import { uuidv7 } from "uuidv7";
 import { createMediaWorker, defaultWorkerLogger } from "./worker.js";
 import { MEDIA_PROCESSING_QUEUE } from "./queue.js";
 import { getRedisConfig } from "../config/redis.js";
 import { getProcessingCapacityConfig } from "../config/processing-capacity.js";
+import { getPipelineReliabilityConfig } from "../config/pipeline-reliability.js";
 import { createDatabasePool } from "../database/pool.js";
 import { ProcessingCapacityReconciler } from "../modules/media/processing-capacity.js";
+import { PipelineHeartbeatRunner } from "./pipeline-heartbeat.js";
+import { PipelineStatusMonitor } from "./pipeline-status.js";
 import { defaultStorageService } from "../shared/storage/local-storage.service.js";
 import {
   createStorageRuntime,
@@ -16,10 +20,12 @@ async function startWorker(): Promise<void> {
   const logger = defaultWorkerLogger;
   let redisConfig: ReturnType<typeof getRedisConfig>;
   let capacityConfig: ReturnType<typeof getProcessingCapacityConfig>;
+  let reliabilityConfig: ReturnType<typeof getPipelineReliabilityConfig>;
   let storageRuntime: ReturnType<typeof createStorageRuntime>;
   try {
     redisConfig = getRedisConfig();
     capacityConfig = getProcessingCapacityConfig();
+    reliabilityConfig = getPipelineReliabilityConfig();
     storageRuntime = createStorageRuntime();
     await defaultStorageService.init();
     for (const dest of storageRuntime.destinations.values()) {
@@ -50,9 +56,12 @@ async function startWorker(): Promise<void> {
     "Starting Lumen media processing worker",
   );
 
+  const workerInstanceId = `worker-${process.pid}-${uuidv7().slice(0, 8)}`;
   let db: ReturnType<typeof createDatabasePool> | undefined;
   let worker: ReturnType<typeof createMediaWorker> | undefined;
   let capacityReconciler: ProcessingCapacityReconciler | undefined;
+  let heartbeatRunner: PipelineHeartbeatRunner | undefined;
+  let statusMonitor: PipelineStatusMonitor | undefined;
   try {
     db = createDatabasePool();
     worker = createMediaWorker({
@@ -64,9 +73,31 @@ async function startWorker(): Promise<void> {
       batchSize: capacityConfig.reconcileBatchSize,
       logger,
     });
+    heartbeatRunner = new PipelineHeartbeatRunner(
+      db,
+      "media_worker",
+      workerInstanceId,
+      {
+        intervalMs: reliabilityConfig.heartbeatIntervalMs,
+        retentionMs: reliabilityConfig.heartbeatRetentionMs,
+        pruneBatchSize: reliabilityConfig.heartbeatPruneBatchSize,
+        logger,
+      },
+    );
+    statusMonitor = new PipelineStatusMonitor(db, {
+      intervalMs: reliabilityConfig.heartbeatIntervalMs,
+      heartbeatStaleMs: reliabilityConfig.heartbeatStaleMs,
+      outboxUnpublishedDelayMs: reliabilityConfig.outboxUnpublishedDelayMs,
+      queuedJobDelayMs: reliabilityConfig.queuedJobDelayMs,
+      logger,
+    });
     capacityReconciler.start();
+    heartbeatRunner.start();
+    statusMonitor.start();
   } catch (err) {
     logger.error({ err }, "Failed to start Lumen media processing worker");
+    await statusMonitor?.stop().catch(() => {});
+    await heartbeatRunner?.stop().catch(() => {});
     await capacityReconciler?.stop().catch(() => {});
     await worker?.close().catch(() => {});
     await db?.end().catch(() => {});
@@ -81,6 +112,8 @@ async function startWorker(): Promise<void> {
   const activeDb = db;
   const activeWorker = worker;
   const activeCapacityReconciler = capacityReconciler;
+  const activeHeartbeatRunner = heartbeatRunner;
+  const activeStatusMonitor = statusMonitor;
   let isShuttingDown = false;
 
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
@@ -107,6 +140,18 @@ async function startWorker(): Promise<void> {
     forceShutdownTimer.unref();
 
     let exitCode = 0;
+    try {
+      await activeStatusMonitor.stop();
+    } catch (err) {
+      exitCode = 1;
+      logger.error({ err }, "Error stopping pipeline status monitor");
+    }
+    try {
+      await activeHeartbeatRunner.stop();
+    } catch (err) {
+      exitCode = 1;
+      logger.error({ err }, "Error stopping pipeline heartbeat runner");
+    }
     try {
       await activeCapacityReconciler.stop();
     } catch (err) {

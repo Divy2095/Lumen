@@ -65,6 +65,7 @@ it("fresh guarded migrations include 001 through 010 and both encryption identif
       "008_storage_destinations",
       "009_process_and_export",
       "010_processing_capacity",
+      "011_pipeline_reliability",
     ]);
     const columns = (
       await c.query(

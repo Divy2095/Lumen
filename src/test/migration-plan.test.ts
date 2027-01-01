@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readTestMigrationPlan } from "./migration-plan.js";
 
-it("returns only the reviewed 001 through 010 up sections", async () => {
+it("returns only the reviewed 001 through 011 up sections", async () => {
   const plan = await readTestMigrationPlan();
   assert.deepEqual(
     plan.map((entry) => entry.name),
@@ -20,6 +20,7 @@ it("returns only the reviewed 001 through 010 up sections", async () => {
       "008_storage_destinations.sql",
       "009_process_and_export.sql",
       "010_processing_capacity.sql",
+      "011_pipeline_reliability.sql",
     ],
   );
   assert.match(
@@ -47,19 +48,20 @@ it("fails closed for missing, extra, or unsafe migration files", async () => {
       "008_storage_destinations.sql",
       "009_process_and_export.sql",
       "010_processing_capacity.sql",
+      "011_pipeline_reliability.sql",
     ];
     for (const name of names)
       await writeFile(
         join(directory, name),
         "-- Up Migration\nSELECT 1;\n-- Down Migration\nSELECT 1;\n",
       );
-    assert.equal((await readTestMigrationPlan(directory)).length, 10);
+    assert.equal((await readTestMigrationPlan(directory)).length, 11);
     await writeFile(
-      join(directory, "011_unreviewed.sql"),
+      join(directory, "012_unreviewed.sql"),
       "-- Up Migration\nSELECT 1;\n-- Down Migration\n",
     );
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
-    await rm(join(directory, "011_unreviewed.sql"));
+    await rm(join(directory, "012_unreviewed.sql"));
     await rm(join(directory, names[2]!));
     await assert.rejects(readTestMigrationPlan(directory), /requires review/);
     for (const unsafe of [
@@ -177,5 +179,24 @@ it("010 creates forward-only durable processing capacity reservations and backfi
   assert.match(
     await readFile("migrations/010_processing_capacity.sql", "utf8"),
     /Migration 010 is forward-only/,
+  );
+});
+
+it("011 creates forward-only durable pipeline component heartbeats and diagnostic indexes", async () => {
+  const up = (await readTestMigrationPlan())[10]!.up;
+  assert.match(up, /CREATE TABLE pipeline_component_heartbeats/);
+  assert.match(up, /PRIMARY KEY \(component, instance_id\)/);
+  assert.match(up, /chk_pipeline_heartbeat_component/);
+  assert.match(up, /chk_pipeline_heartbeat_instance_id/);
+  assert.match(up, /chk_pipeline_heartbeat_status/);
+  assert.match(up, /chk_pipeline_heartbeat_timestamps/);
+  assert.match(up, /idx_pipeline_heartbeats_component_status/);
+  assert.match(up, /idx_pipeline_heartbeats_prune/);
+  assert.match(up, /idx_outbox_events_published_at/);
+  assert.match(up, /idx_processing_jobs_completed_at/);
+  assert.doesNotMatch(up, /^\s*(UPDATE|INSERT|DELETE|DROP|TRUNCATE)\b/im);
+  assert.match(
+    await readFile("migrations/011_pipeline_reliability.sql", "utf8"),
+    /Migration 011 is forward-only/,
   );
 });

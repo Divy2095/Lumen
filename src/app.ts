@@ -15,7 +15,12 @@ import { dashboardRoutes } from "./modules/browser/dashboard.route.js";
 import { getCorsConfig } from "./config/cors.js";
 import { applyLogRedaction, getRateLimitConfig } from "./config/rate-limit.js";
 import rateLimitPlugin, { type RateLimiter } from "./plugins/rate-limit.js";
+import { getPipelineReliabilityConfig } from "./config/pipeline-reliability.js";
 import { healthRoutes } from "./modules/health/health.route.js";
+import {
+  createRedisReadinessChecker,
+  type RedisReadinessChecker,
+} from "./modules/health/redis-readiness.js";
 import { mediaRoutes } from "./modules/media/media.route.js";
 import {
   browserMediaRouteStorageOptions,
@@ -32,6 +37,8 @@ export interface BuildAppOptions extends FastifyServerOptions {
   storageRuntime?: StorageRuntime;
   /** Optional caller-owned rate limiter override for deterministic tests. */
   rateLimiter?: RateLimiter;
+  /** Optional caller-owned Redis readiness checker override for deterministic tests. */
+  readinessRedis?: RedisReadinessChecker;
 }
 
 export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
@@ -40,6 +47,7 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
     clerkService,
     storageRuntime: providedStorageRuntime,
     rateLimiter,
+    readinessRedis: providedReadinessRedis,
     ...fastifyOpts
   } = opts;
   const rateLimitConfig = getRateLimitConfig();
@@ -147,7 +155,26 @@ export function buildApp(opts: BuildAppOptions = {}): FastifyInstance {
     }
   }
 
-  app.register(healthRoutes);
+  let readinessRedis = providedReadinessRedis;
+  let readinessTimeoutMs: number | undefined;
+  if (!skipDatabase && readinessRedis === undefined) {
+    const reliabilityConfig = getPipelineReliabilityConfig();
+    readinessTimeoutMs = reliabilityConfig.readinessCheckTimeoutMs;
+    readinessRedis = createRedisReadinessChecker({
+      timeoutMs: readinessTimeoutMs,
+    });
+    const ownedReadinessRedis = readinessRedis;
+    app.addHook("onClose", async () => {
+      await ownedReadinessRedis.close?.();
+    });
+  }
+
+  app.register(healthRoutes, {
+    redisChecker: readinessRedis,
+    ...(readinessTimeoutMs !== undefined
+      ? { timeoutMs: readinessTimeoutMs }
+      : {}),
+  });
 
   return app;
 }

@@ -14,7 +14,9 @@ import {
 import { createDatabasePool } from "../database/pool.js";
 import { createRedisConnection, getRedisConfig } from "../config/redis.js";
 import { integerSetting, MAX_TIMER_MS } from "../config/media-processing.js";
+import { getPipelineReliabilityConfig } from "../config/pipeline-reliability.js";
 import { defaultWorkerLogger, type WorkerLogger } from "./worker.js";
+import { PipelineHeartbeatRunner } from "./pipeline-heartbeat.js";
 
 export interface OutboxPublisherOptions {
   batchSize?: number;
@@ -424,10 +426,17 @@ export async function closeOutboxResources(
   publisher: Pick<OutboxPublisher, "stop">,
   producer: Pick<ReturnType<typeof createOutboxProducer>, "close">,
   db: Pick<Pool, "end">,
+  heartbeat?: Pick<PipelineHeartbeatRunner, "stop">,
 ): Promise<void> {
   const errors: unknown[] = [];
-  // Stop polling before disconnecting its producer. Close both resources even on failure.
-  for (const cleanup of [() => publisher.stop(), () => producer.close(), () => db.end()]) {
+  // Stop polling and heartbeat before disconnecting producer/pool. Close every resource even on failure.
+  const cleanups: Array<() => Promise<void>> = [
+    () => publisher.stop(),
+    ...(heartbeat ? [() => heartbeat.stop()] : []),
+    () => producer.close(),
+    () => db.end(),
+  ];
+  for (const cleanup of cleanups) {
     try {
       await cleanup();
     } catch (error) {
@@ -442,11 +451,23 @@ export async function closeOutboxResources(
  */
 async function runStandalone(): Promise<void> {
   const SHUTDOWN_TIMEOUT_MS = 10000;
+  const reliabilityConfig = getPipelineReliabilityConfig();
   const db = createDatabasePool({
     connectionTimeoutMillis: 2_000, statement_timeout: 4_000, query_timeout: 4_500,
   });
   const producer = createOutboxProducer(defaultWorkerLogger);
   const publisher = new OutboxPublisher(db, producer);
+  const heartbeat = new PipelineHeartbeatRunner(
+    db,
+    "outbox_publisher",
+    publisher.publisherId,
+    {
+      intervalMs: reliabilityConfig.heartbeatIntervalMs,
+      retentionMs: reliabilityConfig.heartbeatRetentionMs,
+      pruneBatchSize: reliabilityConfig.heartbeatPruneBatchSize,
+      logger: publisher.logger,
+    },
+  );
 
   let isShuttingDown = false;
 
@@ -468,7 +489,7 @@ async function runStandalone(): Promise<void> {
     forceTimer.unref();
 
     try {
-      await closeOutboxResources(publisher, producer, db);
+      await closeOutboxResources(publisher, producer, db, heartbeat);
       clearTimeout(forceTimer);
       publisher.logger.info({}, "Outbox publisher shutdown completed cleanly");
       process.exit(signal ? 0 : 1);
@@ -482,6 +503,7 @@ async function runStandalone(): Promise<void> {
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
+  heartbeat.start();
   publisher.start((error) => {
     publisher.logger.error(
       { errorType: error instanceof Error ? error.name : "Unknown error",
