@@ -1030,3 +1030,152 @@ it("reports a committed identity link if result delivery fails without repeating
   );
   assert.ok(!f.errors.join("").includes(f.key.apiKey));
 });
+
+it("runs job:recovery:report read-only non-interactively and exits 2 when Redis is unavailable", async () => {
+  const f = fixture();
+  f.setInteractive(false);
+  let redisStatus: "ok" | "unavailable" = "ok";
+  f.session.stuckWorkRecoveryService = {
+    report: async (input) => ({
+      mode: "report",
+      asOf: "2027-01-01T12:00:00.000Z",
+      projectId: input.projectId ?? null,
+      limit: input.limit ?? null,
+      truncated: false,
+      redis: { status: redisStatus, ...(redisStatus === "unavailable" ? { errorCode: "timeout" } : {}) },
+      summary: {
+        total: 0,
+        eligible: 0,
+        expiredWorkerLeases: 0,
+        ambiguous: 0,
+        redisUnavailable: 0,
+        byClassification: {
+          pending_publisher: 0,
+          live_delivery: 0,
+          confirmed_missing_delivery: 0,
+          valid_lease: 0,
+          exhausted: 0,
+          terminal: 0,
+          ambiguous: 0,
+          redis_unavailable: 0,
+          not_found: 0,
+        },
+      },
+      jobs: [],
+      expiredUploadClaims: null,
+    }),
+    preview: async () => {
+      throw new Error("unexpected preview");
+    },
+    redispatch: async () => {
+      throw new Error("unexpected redispatch");
+    },
+  };
+  assert.equal(
+    await runProvisioningCli(
+      ["job:recovery:report", ...targetArgs, "--project-id", projectId, "--limit", "10"],
+      f.io,
+      f.connect,
+    ),
+    0,
+  );
+  redisStatus = "unavailable";
+  assert.equal(
+    await runProvisioningCli(
+      ["job:recovery:report", ...targetArgs],
+      f.io,
+      f.connect,
+    ),
+    2,
+  );
+  assert.ok(f.output.some((line) => line.includes('"status":"unavailable"')));
+});
+
+it("requires interactive confirmation for job:redispatch and supports non-interactive --dry-run", async () => {
+  const redispatchArgs = [
+    "job:redispatch",
+    ...targetArgs,
+    "--project-id",
+    projectId,
+    "--job-id",
+    keyId,
+    "--job-id",
+    replacementId,
+  ];
+  let writes = 0;
+  let previews = 0;
+  const makeRecovery = (outcome: "redispatched" | "ambiguous") => ({
+    report: async () => {
+      throw new Error("unexpected report");
+    },
+    preview: async () => {
+      previews += 1;
+      return {
+        mode: "preview" as const,
+        asOf: "2027-01-01T12:00:00.000Z",
+        projectId,
+        limit: null,
+        truncated: false,
+        redis: { status: "ok" as const },
+        summary: {
+          total: 2,
+          eligible: 1,
+          expiredWorkerLeases: 0,
+          ambiguous: 1,
+          redisUnavailable: 0,
+          byClassification: {
+            pending_publisher: 0,
+            live_delivery: 0,
+            confirmed_missing_delivery: 1,
+            valid_lease: 0,
+            exhausted: 0,
+            terminal: 0,
+            ambiguous: 1,
+            redis_unavailable: 0,
+            not_found: 0,
+          },
+        },
+        jobs: [],
+        expiredUploadClaims: null,
+      };
+    },
+    redispatch: async () => {
+      writes += 1;
+      return [
+        { job_id: keyId, outcome, reasons: [] },
+        { job_id: replacementId, outcome: "redispatched" as const, reasons: [] },
+      ];
+    },
+  });
+
+  const nonInteractive = fixture();
+  nonInteractive.setInteractive(false);
+  nonInteractive.session.stuckWorkRecoveryService = makeRecovery("redispatched");
+  assert.equal(await runProvisioningCli(redispatchArgs, nonInteractive.io, nonInteractive.connect), 1);
+  assert.equal(writes, 0);
+
+  assert.equal(
+    await runProvisioningCli([...redispatchArgs, "--dry-run"], nonInteractive.io, nonInteractive.connect),
+    0,
+  );
+  assert.equal(previews, 1);
+  assert.equal(writes, 0);
+
+  const cancelled = fixture();
+  cancelled.session.stuckWorkRecoveryService = makeRecovery("redispatched");
+  cancelled.setAnswer(`job:redispatch lumen lumen ${projectId} ${keyId}`);
+  assert.equal(await runProvisioningCli(redispatchArgs, cancelled.io, cancelled.connect), 2);
+  assert.equal(writes, 0);
+
+  const partial = fixture();
+  partial.session.stuckWorkRecoveryService = makeRecovery("ambiguous");
+  partial.setAnswer(`job:redispatch lumen lumen ${projectId} ${keyId} ${replacementId}`);
+  assert.equal(await runProvisioningCli(redispatchArgs, partial.io, partial.connect), 1);
+  assert.equal(writes, 1);
+
+  const applied = fixture();
+  applied.session.stuckWorkRecoveryService = makeRecovery("redispatched");
+  applied.setAnswer(`job:redispatch lumen lumen ${projectId} ${keyId} ${replacementId}`);
+  assert.equal(await runProvisioningCli(redispatchArgs, applied.io, applied.connect), 0);
+  assert.equal(writes, 2);
+});

@@ -1,6 +1,10 @@
 import { runWebhookCli } from "../modules/webhooks/webhook-management.cli.js";
 import { UploadRecoveryService } from "../modules/media/upload-recovery.service.js";
 import { UploadExpirationService } from "../modules/media/upload-expiration.service.js";
+import {
+  createBullMqDeliveryInspector,
+  StuckWorkRecoveryService,
+} from "../workers/stuck-work-recovery.js";
 import { WebhookManagementService } from "../modules/webhooks/webhook-management.service.js";
 import {
   WebhookEncryption,
@@ -63,6 +67,10 @@ const io: ProvisioningIO = {
 const webhook = process.argv[2]?.startsWith("webhook:") === true;
 const uploadExpiration = process.argv[2] === "upload:expire";
 const uploadRecovery = uploadExpiration || process.argv[2] === "upload:expired:list";
+const jobRedispatch = process.argv[2] === "job:redispatch";
+const jobRecovery = jobRedispatch || process.argv[2] === "job:recovery:report";
+const boundedWrite = uploadExpiration || jobRedispatch;
+const boundedRead = uploadRecovery || jobRecovery;
 const checkedDatabaseConfig = (target: { database: string; role: string }) => {
   const config = getDatabasePoolConfig();
   const host = config.host ?? "127.0.0.1";
@@ -78,11 +86,11 @@ const openConnection = async ({ config, endpoint }: ReturnType<typeof checkedDat
   const client = new Client({
     ...config,
     application_name: "lumen-operator-provisioning",
-    ...(uploadRecovery ? {
+    ...(boundedRead ? {
       statement_timeout: 5_000,
       query_timeout: 8_000,
     } : {}),
-    ...(uploadExpiration ? {
+    ...(boundedWrite ? {
       connectionTimeoutMillis: 5_000,
       idle_in_transaction_session_timeout: 10_000,
     } : {}),
@@ -104,26 +112,42 @@ const connect = async (target: { database: string; role: string }) => {
   const allowlist = webhook
     ? hostnameAllowlist(process.env.WEBHOOK_HOSTNAME_ALLOWLIST)
     : [];
+  const redisInspector = jobRecovery
+    ? createBullMqDeliveryInspector()
+    : undefined;
   const { client, endpoint } = await openConnection(databaseConfig);
+  const openRecoveryDb = async () => {
+    const { client: operationClient } = await openConnection(checkedDatabaseConfig(target));
+    const service = new ProvisioningService(operationClient, target);
+    return {
+      db: operationClient,
+      verifyTarget: () => service.verifyTarget(),
+      close: () => operationClient.end(),
+    };
+  };
   return {
     service: new ProvisioningService(client, target),
     uploadRecoveryService: new UploadRecoveryService(client),
     ...(uploadExpiration ? {
-      uploadExpirationService: new UploadExpirationService(async () => {
-        const { client: operationClient } = await openConnection(checkedDatabaseConfig(target));
-        const service = new ProvisioningService(operationClient, target);
-        return {
-          db: operationClient,
-          verifyTarget: () => service.verifyTarget(),
-          close: () => operationClient.end(),
-        };
-      }),
+      uploadExpirationService: new UploadExpirationService(openRecoveryDb),
+    } : {}),
+    ...(redisInspector ? {
+      stuckWorkRecoveryService: new StuckWorkRecoveryService(
+        openRecoveryDb,
+        redisInspector,
+      ),
     } : {}),
     webhookService: encryption
       ? new WebhookManagementService(client, target, encryption, allowlist)
       : undefined,
     endpoint,
-    close: () => client.end(),
+    close: async () => {
+      try {
+        await redisInspector?.close();
+      } finally {
+        await client.end();
+      }
+    },
   };
 };
 process.exitCode = webhook

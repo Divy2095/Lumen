@@ -22,6 +22,13 @@ import {
   type UploadExpirationSelection,
   type UploadExpirationService,
 } from "../media/upload-expiration.service.js";
+import {
+  parseJobRedispatchSelection,
+  parseRecoveryReportSelection,
+  type JobRedispatchSelection,
+  type RecoveryReportSelection,
+  type StuckWorkRecoveryService,
+} from "../../workers/stuck-work-recovery.js";
 
 export const provisioningUsage = `Usage: npm run provision -- <command> --database <database> --role <role> [options]
   project:create --name <name> (--email <ownership-email> | --account-id <uuid>)
@@ -30,6 +37,8 @@ export const provisioningUsage = `Usage: npm run provision -- <command> --databa
   key:list --project-id <uuid>
   upload:expired:list --project-id <uuid> [--limit <1-200>] [--cursor <cursor>]
   upload:expire --project-id <uuid> --claim <asset-uuid>:<claim-uuid> [--claim <pair> ...] [--dry-run]
+  job:recovery:report [--project-id <uuid>] [--job-id <uuid> ...] [--limit <1-200>]
+  job:redispatch --project-id <uuid> --job-id <uuid> [--job-id <uuid> ...] [--dry-run]
   key:revoke --project-id <uuid> --key-id <uuid>
   key:rotate --project-id <uuid> --key-id <uuid> --name <name> [--expires-at <UTC timestamp> | --no-expiry]
   identity:link --account-id <uuid> --provider clerk --subject <clerk-user-id>
@@ -37,7 +46,9 @@ Webhook endpoint commands: npm run provision -- webhook:help
 Writes require an interactive terminal and typed confirmation. No --yes or piped secret output.
 Key lifetime defaults to 90 days. Account email ownership is not verified.
 Identity linking requires an existing account and never matches by email.
-Rotation only issues a replacement. Deploy and verify it, then explicitly revoke the predecessor.`;
+Rotation only issues a replacement. Deploy and verify it, then explicitly revoke the predecessor.
+job:recovery:report is read-only and exits 0 when complete or 2 if Redis state is unavailable.
+job:redispatch only requeues the verified original outbox event; it does not reset attempts, steal leases, or delete storage.`;
 
 type Command =
   | {
@@ -50,6 +61,8 @@ type Command =
   | { command: "key:list"; target: DatabaseTarget; projectId: string }
   | { command: "upload:expired:list"; target: DatabaseTarget; input: ExpiredUploadSelection }
   | { command: "upload:expire"; target: DatabaseTarget; input: UploadExpirationSelection; dryRun: boolean }
+  | { command: "job:recovery:report"; target: DatabaseTarget; input: RecoveryReportSelection }
+  | { command: "job:redispatch"; target: DatabaseTarget; input: JobRedispatchSelection; dryRun: boolean }
   | { command: "key:revoke"; target: DatabaseTarget; input: SelectedKey }
   | { command: "key:rotate"; target: DatabaseTarget; input: RotateKeyInput }
   | {
@@ -65,6 +78,10 @@ export function parseProvisioningArgs(args: string[]): Command {
       ? ["project-id", "limit", "cursor"]
       : command === "upload:expire"
       ? ["project-id", "claim", "dry-run"]
+      : command === "job:recovery:report"
+      ? ["project-id", "job-id", "limit"]
+      : command === "job:redispatch"
+      ? ["project-id", "job-id", "dry-run"]
       : command === "project:create"
       ? ["name", "email", "account-id"]
       : command === "key:issue"
@@ -83,6 +100,7 @@ export function parseProvisioningArgs(args: string[]): Command {
   if (!allowed) throw new ProvisioningError("INVALID_ARGUMENTS");
   const options = new Map<string, string>();
   const claims: string[] = [];
+  const jobIds: string[] = [];
   for (let i = 1; i < args.length; i++) {
     const option = args[i]?.slice(2);
     if (
@@ -99,6 +117,7 @@ export function parseProvisioningArgs(args: string[]): Command {
       if (!value || value.startsWith("--"))
         throw new ProvisioningError("INVALID_ARGUMENTS");
       if (option === "claim") claims.push(value);
+      else if (option === "job-id") jobIds.push(value);
       else options.set(option, value);
     }
   }
@@ -125,6 +144,25 @@ export function parseProvisioningArgs(args: string[]): Command {
       command,
       target,
       input: parseExpiredUploadSelection(options.get("project-id") ?? "", options.get("limit"), options.get("cursor")),
+    };
+  }
+  if (command === "job:recovery:report") {
+    return {
+      command,
+      target,
+      input: parseRecoveryReportSelection({
+        projectId: options.get("project-id"),
+        jobIds,
+        limit: options.get("limit"),
+      }),
+    };
+  }
+  if (command === "job:redispatch") {
+    return {
+      command,
+      target,
+      input: parseJobRedispatchSelection(options.get("project-id") ?? "", jobIds),
+      dryRun: options.has("dry-run"),
     };
   }
   if (command === "identity:link") {
@@ -195,6 +233,10 @@ export interface ProvisioningIO {
 export interface ProvisioningSession {
   uploadRecoveryService?: Pick<UploadRecoveryService, "listExpired">;
   uploadExpirationService?: Pick<UploadExpirationService, "preview" | "expire">;
+  stuckWorkRecoveryService?: Pick<
+    StuckWorkRecoveryService,
+    "report" | "preview" | "redispatch"
+  >;
   service: Pick<
     ProvisioningService,
     | "verifyTarget"
@@ -225,6 +267,18 @@ const messages: Record<string, string> = {
   DUPLICATE_UPLOAD_ASSET: "Each asset may be selected only once per batch.",
   UPLOAD_EXPIRATION_DELIVERY_FAILED:
     "Upload expiration results could not be displayed. Inspect the selected claims before repeating the command.",
+  RECOVERY_PROJECT_REQUIRED:
+    "Specify --project-id when selecting explicit --job-id values.",
+  INVALID_RECOVERY_REPORT_LIMIT:
+    "Choose a job recovery report limit between 1 and 200.",
+  INVALID_JOB_RECOVERY_BATCH:
+    "Select between 1 and 20 processing jobs.",
+  DUPLICATE_JOB_ID:
+    "Each processing job may be selected only once per batch.",
+  JOB_REDISPATCH_DELIVERY_FAILED:
+    "Job redispatch results could not be displayed. Inspect the selected jobs with job:recovery:report before repeating the command.",
+  RECOVERY_REPORT_TIMEOUT:
+    "The job recovery report timed out. Try again.",
   INVALID_NAME:
     "Names must contain 1–100 characters without surrounding whitespace or control characters.",
   INVALID_EMAIL:
@@ -272,6 +326,7 @@ export async function runProvisioningCli(
 ): Promise<number> {
   let session: ProvisioningSession | undefined;
   let listingUploads = false;
+  let listingJobRecovery = false;
   let persistedKeyId: string | undefined;
   let predecessorId: string | undefined;
   let revokedKey: SelectedKey | undefined;
@@ -286,11 +341,14 @@ export async function runProvisioningCli(
     }
     const command = parseProvisioningArgs(args);
     listingUploads = command.command === "upload:expired:list";
+    listingJobRecovery = command.command === "job:recovery:report";
     if (
       command.command !== "project:list" &&
       command.command !== "key:list" &&
       command.command !== "upload:expired:list" &&
+      command.command !== "job:recovery:report" &&
       !(command.command === "upload:expire" && command.dryRun) &&
+      !(command.command === "job:redispatch" && command.dryRun) &&
       !io.interactive()
     )
       throw new ProvisioningError("INTERACTIVE_TERMINAL_REQUIRED");
@@ -313,6 +371,43 @@ export async function runProvisioningCli(
       if (!session.uploadRecoveryService) throw new Error("Upload reporting session unavailable");
       await io.write(JSON.stringify(await session.uploadRecoveryService.listExpired(command.input)));
       return 0;
+    }
+    if (command.command === "job:recovery:report") {
+      if (!session.stuckWorkRecoveryService) {
+        throw new Error("Job recovery reporting session unavailable");
+      }
+      const report = await session.stuckWorkRecoveryService.report(command.input);
+      await io.write(JSON.stringify(report));
+      return report.redis.status === "unavailable" ? 2 : 0;
+    }
+    if (command.command === "job:redispatch") {
+      const recovery = session.stuckWorkRecoveryService;
+      if (!recovery) throw new Error("Job recovery session unavailable");
+      const { projectId, jobIds } = command.input;
+      if (command.dryRun) {
+        const preview = await recovery.preview(command.input);
+        await io.write(JSON.stringify(preview));
+        return preview.redis.status === "unavailable" ? 2 : 0;
+      }
+      await io.write(`Selected processing jobs: ${JSON.stringify(command.input)}`);
+      const phrase = [
+        command.command, command.target.database, command.target.role, projectId, ...jobIds,
+      ].join(" ");
+      if (await io.question(`Type ${JSON.stringify(phrase)} to confirm job redispatch: `) !== phrase) {
+        throw new ProvisioningError("CONFIRMATION_CANCELLED");
+      }
+      if (!io.interactive()) throw new ProvisioningError("INTERACTIVE_TERMINAL_REQUIRED");
+      const results = await recovery.redispatch(command.input);
+      try {
+        await io.write(JSON.stringify({
+          mode: "apply",
+          projectId,
+          results,
+        }));
+      } catch {
+        throw new ProvisioningError("JOB_REDISPATCH_DELIVERY_FAILED");
+      }
+      return results.every(({ outcome }) => outcome === "redispatched") ? 0 : 1;
     }
     if (command.command === "upload:expire") {
       const expiration = session.uploadExpirationService;
@@ -447,7 +542,7 @@ export async function runProvisioningCli(
     return 0;
   } catch (error) {
     const known = error instanceof ProvisioningError;
-    const reportTimedOut = listingUploads && error instanceof Error &&
+    const reportTimedOut = (listingUploads || listingJobRecovery) && error instanceof Error &&
       (("code" in error && error.code === "57014") || error.message === "Query read timeout");
     const code = persistedKeyId
       ? "SECRET_DELIVERY_FAILED"
@@ -460,7 +555,7 @@ export async function runProvisioningCli(
             : known
               ? error.code
               : reportTimedOut
-                ? "UPLOAD_REPORT_TIMEOUT"
+                ? (listingJobRecovery ? "RECOVERY_REPORT_TIMEOUT" : "UPLOAD_REPORT_TIMEOUT")
                 : "DATABASE_OPERATION_FAILED";
     io.error(
       messages[code] ??

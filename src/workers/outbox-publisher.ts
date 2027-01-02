@@ -67,7 +67,7 @@ function isFatalRedisError(error: unknown): boolean {
     !/^(?:LOADING|TRYAGAIN|CLUSTERDOWN|MASTERDOWN|READONLY|BUSY)\b/.test(error.message);
 }
 
-function processingPayload(event: OutboxEventRow): ProcessingJobPayload | null {
+export function processingPayload(event: OutboxEventRow): ProcessingJobPayload | null {
   let value = event.payload;
   if (typeof value === "string") {
     try {
